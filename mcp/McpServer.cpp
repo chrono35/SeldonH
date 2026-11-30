@@ -94,6 +94,8 @@ QJsonArray McpServer::toolList()
 {
     QJsonArray out;
     for (const tools::ToolDef& d : tools::all()) {
+        // Programmes JavaScript : propres à l'application (QtQml) ; l'assistant qui appelle ce serveur a ses propres moyens.
+        if (d.methodId == QLatin1String("script") || d.methodId == QLatin1String("r")) continue;
         QJsonObject schema = d.parameters;
         QJsonObject props = schema.value("properties").toObject();
         QString desc = d.description;

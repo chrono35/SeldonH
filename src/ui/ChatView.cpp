@@ -30,6 +30,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "../core/MathText.h"
 #include "../core/DocxWriter.h"
+#include "../core/ScriptRunner.h"
 
 #include <QFile>
 #include <QRegularExpression>
@@ -243,6 +244,25 @@ void ChatView::toggleThinking(int index)
     if (index < 0 || index >= items_.size()) return;
     items_[index].thinkingShown = !items_[index].thinkingShown;
     render();
+}
+
+void ChatView::toggleCode(int index)
+{
+    if (index < 0 || index >= items_.size()) return;
+    items_[index].codeShown = !items_[index].codeShown;
+    render();
+}
+
+QString ChatView::codeOf(int index, int k) const
+{
+    if (index < 0 || index >= items_.size()) return {};
+    return seldon::script::codesIn(items_[index].html).value(k);
+}
+
+QString ChatView::codeLanguageOf(int index, int k) const
+{
+    if (index < 0 || index >= items_.size()) return {};
+    return seldon::script::codeLanguagesIn(items_[index].html).value(k);
 }
 
 void ChatView::setActions(int index, const QStringList& linksHtml)
@@ -496,6 +516,42 @@ QString ChatView::bubble(const Item& it, bool forExport, bool last, bool firstAi
                                                 "<b>%1</b>%2")
                                      .arg(it.kind == Item::Figure ? tr("SeldonH") : tr("Calcul SeldonH"),
                                           title.isEmpty() ? QString() : QStringLiteral(" &nbsp;·&nbsp; ") + title);
+            // Programmes exécutés (repères <!--seldon-code:…-->) : lien replié, ou bloc blanc sur noir avec Copier / Réexécuter.
+            // Dans un export, le programme est toujours écrit (reproductibilité).
+            {
+                static const QRegularExpression codeRe(QStringLiteral("<!--seldon-code:(?:([a-z]+):)?([A-Za-z0-9_-]*)-->"));
+                const int self = int(&it - items_.constData());
+                QString out;
+                qsizetype last = 0;
+                int k = 0;
+                for (auto m = codeRe.globalMatch(body); m.hasNext(); ++k) {
+                    const auto mm = m.next();
+                    out += body.mid(last, mm.capturedStart() - last);
+                    last = mm.capturedEnd();
+                    const bool isR = mm.captured(1) == QLatin1String("r");
+                    const QString code = QString::fromUtf8(QByteArray::fromBase64(mm.captured(2).toLatin1(),
+                                                                                  QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals));
+                    const int lines = int(code.trimmed().count(QLatin1Char('\n'))) + 1;
+                    if (forExport) {
+                        out += QStringLiteral("<p style=\"font-size:small\">%1</p>").arg(isR ? tr("Programme R exécuté :") : tr("Programme exécuté :"))
+                               + seldon::script::codeBlockHtml(code);
+                    } else if (!it.codeShown) {
+                        out += QStringLiteral("<p style=\"margin-top:6px; font-size:small\"><a href=\"seldon://code/%1\" style=\"color:%2\">%3</a></p>")
+                                   .arg(self).arg(muted, isR ? tr("▸ Voir le programme R (%n ligne(s))", nullptr, lines)
+                                                             : tr("▸ Voir le programme (%n ligne(s))", nullptr, lines));
+                    } else {
+                        out += QStringLiteral("<p style=\"margin-top:6px; font-size:small\"><a href=\"seldon://code/%1\" style=\"color:%2\">%3</a>"
+                                              " &nbsp;·&nbsp; <a href=\"seldon://copycode/%1?k=%4\" title=\"%5\">%6</a>"
+                                              " &nbsp;·&nbsp; <a href=\"seldon://reruncode/%1?k=%4\" title=\"%7\">%8</a></p>")
+                                   .arg(self).arg(muted, tr("▾ Masquer le programme")).arg(k)
+                                   .arg(tr("Copier le programme dans le presse-papiers"), tr("📋 Copier"),
+                                        tr("Mettre le programme dans la question, pour le modifier ou le relancer tel quel"),
+                                        tr("↪ Réexécuter…"))
+                               + seldon::script::codeBlockHtml(code);
+                    }
+                }
+                if (k > 0) body = out + body.mid(last);
+            }
             QString content = body + figuresHtml(it, forExport, muted);
             if (!forExport) {          // « Copier » : toute la fiche, mise en forme, tableaux et vignettes compris
                 const int self = int(&it - items_.constData());

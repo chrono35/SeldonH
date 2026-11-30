@@ -59,6 +59,7 @@ struct RunOutcome {
     QVector<QJsonObject> extraPlots; // figures supplémentaires dans leur propre onglet (traces MCMC d'un événement)
     QJsonObject chrSpec;            // modèle ChronoModel préparé par SeldonH (tableau, action « model ») : à proposer à l'enregistrement
     QVector<QJsonObject> requests;  // demandes exécutées (normalisées) : suites proposées sous la réponse
+    QString     error;              // programme (« script ») qui n'a pas pu s'exécuter : le modèle doit le corriger
     QString     title;              // opération(s) réellement calculée(s), en clair (« Calibration 14C », « Durée entre … ») :
                                     // titre de la fiche, pour que l'utilisateur contrôle le choix de l'outil
 };
@@ -242,6 +243,10 @@ public:
     // calculées, pour que « ans » et les variables suivent la conversation (« /3 » après un résultat). nullptr : une
     // calculatrice neuve à chaque appel (tests, serveur MCP).
     static void setSharedCalculator(Calculator* calc);
+    // Programmes JavaScript ({"method":"script","code":"…"}, 27/11/2026) : exécutés par script::outcome (src/core/ScriptRunner,
+    // module QtQml), branché ici par script::install() pour que les méthodes ne dépendent pas de QtQml (serveur MCP).
+    // Sans gestionnaire : « exécution des programmes indisponible ».
+    static void setScriptHandler(std::function<RunOutcome(const QJsonObject&, DateFormat)> handler);
 
     // Blocs ```calcul ... ``` (ou ```json avec "method") d'une réponse du modèle : objet JSON, tableau d'objets ou
     // objets séparés par des virgules ; "method" obligatoire. Chaque demande est normalisée (normalizeRequest).

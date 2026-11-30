@@ -45,6 +45,20 @@
           }
         },
         {
+          "id": "donnees",
+          "libelle": "mettre en forme, convertir, filtrer, trier ou faire des calculs sur un tableau ou une liste de valeurs (mesures, coordonnées…), ou traduire un texte",
+          "feuille": {
+            "outils": [
+              "executer_script",
+              "executer_r"
+            ],
+            "fiches": [
+              "29_programmes",
+              "30_programmes_r"
+            ]
+          }
+        },
+        {
           "id": "inverse",
           "libelle": "mesure attendue pour une date connue (calibration inverse)",
           "feuille": {

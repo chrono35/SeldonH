@@ -122,6 +122,20 @@ void walk(const QJsonObject& o, const QString& where, const NumberPool& pool, Re
             }
             continue;
         }
+        // Programme JavaScript ({"method":"script","code":"…"}, 27/11/2026) : il doit lire les données dans « table ». Un
+        // nombre décimal de 10 ou plus écrit en dur et absent des messages est une valeur recopiée de travers ou inventée.
+        // Entiers (180, 360, numéros de colonne) et petits décimaux (0,05, 1,96) : constantes du programme, acceptés.
+        if (key == QLatin1String("code") && v.isString()
+            && (o.value("method").toString() == QLatin1String("script") || o.value("method").toString() == QLatin1String("r"))) {
+            static const QRegularExpression num(QStringLiteral(R"((?<![A-Za-z_$\d.])(\d+\.\d+(?:[eE][-+]?\d+)?))"));
+            for (auto m = num.globalMatch(v.toString()); m.hasNext();) {
+                const QString s = m.next().captured(1);
+                const double x = s.toDouble();
+                if (!std::isfinite(x) || x < 10 || pool.contains(x)) continue;
+                out.measures << QStringLiteral("programme : %1").arg(s);
+            }
+            continue;
+        }
         const bool measure = measureKeys().contains(key), bound = boundKeys().contains(key);
         if (!measure && !bound) continue;
         const double x = numericValue(v);

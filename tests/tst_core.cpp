@@ -66,6 +66,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
 #include "../src/core/Provenance.h"
 #include "../src/core/Stratigraphy.h"
 #include "../src/core/DecisionTree.h"
+#include "../src/core/ScriptRunner.h"
+#include "../src/core/RRunner.h"
 #include "../src/core/Report.h"
 #include <QBuffer>
 #include <QTextDocument>
@@ -3159,6 +3161,42 @@ private slots:
             QVERIFY2(r.ok, j);
             QVERIFY(std::abs(densityArea(r.density) - 1.0) < 1e-6);
         }
+        // Article en âges BP (Buck, JAS 2026, éq. 13 et 14) : d = Ω − θ en cal BP ; médiane de la loi = θ vrai.
+        // Gamma (mobilier 3) : Ω = 2423,44 cal BP, forme 2, taux 0,13481 ; θ vrai = 2410,99 cal BP = −460,99 BC/AD.
+        const DensityFileResult G = build(R"({"law":"gamma","shape":2,"rate":0.13481,"offset_bp":2423.44,"tmin":-900,"tmax":-50,"step":0.5})");
+        QVERIFY2(G.ok, qPrintable(G.error));
+        QCOMPARE(G.points, 1701);
+        QVERIFY(G.placement.contains("2423.44 − x cal BP"));
+        const DensityStats gs = densityStats(G.density);
+        QVERIFY2(std::abs(gs.median - (1950 - 2410.99)) < 0.6, qPrintable(QString::number(gs.median)));
+        QVERIFY(std::abs(gs.mode - (1950 - 2423.44 + 1 / 0.13481)) < 0.6);           // mode de Γ(2) = 1/taux après Ω
+        const QVector<double> gv = reread(G.csv);                                      // rien avant Ω (plus vieux)
+        for (int k = 0; k < gv.size() - 2; ++k) if (-900 + 0.5 * k < 1950 - 2423.44) QCOMPARE(gv[k + 2], 0.0);
+        // mêmes bornes en âges BP
+        QCOMPARE(build(R"({"law":"gamma","shape":2,"rate":0.13481,"offset_bp":2423.44,"age_bp_min":2000,"age_bp_max":2850,"step":0.5})").csv, G.csv);
+        // Log-Student-t (mobilier 1) : Ω = 2403,62 cal BP, μ 2,8375, σ 1,17144, ν 5 ; θ vrai = 2386,54 cal BP
+        const DensityFileResult LT = build(R"({"law":"log-Student-t","mu":2.8375,"sigma":1.17144,"df":5,"omega_bp":2403.62,"tmin":-900,"tmax":-50,"step":0.5})");
+        QVERIFY2(LT.ok, qPrintable(LT.error));
+        QCOMPARE(LT.law, QString("logt"));
+        QVERIFY(std::abs(densityStats(LT.density).median - (1950 - 2386.54)) < 1.0);   // queue coupée à −50 : médiane un peu avancée
+        {   // valeur ponctuelle : dt(z, 5) / (d σ), d = t − (1950 − Ω), comme fit_cadence.R
+            const QVector<double> lv = reread(LT.csv);
+            const double t = -430.0, d = t - (1950 - 2403.62), z = (std::log(d) - 2.8375) / 1.17144;
+            const double dt5 = 8.0 / (3.0 * 3.14159265358979323846 * std::sqrt(5.0)) * std::pow(1 + z * z / 5, -3);
+            QVERIFY(std::abs(lv[2 + int((t + 900) / 0.5)] / (dt5 / (d * 1.17144)) - 1) < 1e-6);
+        }
+        QVERIFY(build(R"({"law":"logt","mu":2.8,"sigma":1.2,"df":5,"offset_bp":2400})").warnings.join(" ").contains("99 %"));
+        QVERIFY(!build(R"({"law":"logt","mu":2.8,"sigma":1.2})").ok);                  // ν requis
+        QVERIFY(!build(R"({"law":"gamma","shape":2,"rate":0.1,"offset":-470,"offset_bp":2420})").ok);
+        // exemples de l'aide (création de fichier) : aucune datation directe ne doit être lancée à leur place
+        for (const char* q : { "Crée un fichier de densité normale de moyenne -500 et d'écart-type 40, nommé date_gauss",
+                               "Crée un fichier de densité gamma de forme 2 et de taux 0,13481, comptée vers le présent depuis 2423,44 cal BP, "
+                               "de 2850 à 2000 cal BP au pas de 0,5 an, nommé F03_ctx5_Gamma",
+                               "Crée un fichier de densité log-Student-t, mu 2,8375, sigma 1,17144, 5 degrés de liberté, comptée vers le présent "
+                               "depuis 2403,62 cal BP, de 2850 à 2000 cal BP au pas de 0,5 an, nommé F01_ctx2_LogT" })
+            for (const QJsonObject& rq : MethodRunner::requestsFromQuestion(QString::fromUtf8(q)))
+                QVERIFY2(rq.value("method").toString() == "density_file",
+                         qPrintable(QString::fromUtf8(q) + " -> " + QJsonDocument(rq).toJson(QJsonDocument::Compact)));
         const DensityFileResult B = build(R"({"law":"beta","alpha":0.5,"beta":0.5,"min":0,"max":10,"points":51})");
         QVERIFY(B.ok && B.warnings.join(" ").contains("infinie"));
         // erreurs
@@ -4707,9 +4745,9 @@ private slots:
     void toolsSchema()
     {
         const auto& all = seldon::tools::all();
-        QCOMPARE(all.size(), 17);
+        QCOMPARE(all.size(), 19);                       // dont executer_script (JavaScript) et executer_r (R, 30/11/2026)
         const QJsonArray api = seldon::tools::schemaForApi();
-        QCOMPARE(api.size(), 17);
+        QCOMPARE(api.size(), 19);
         static const QRegularExpression okName("^[a-z0-9_]{1,64}$");
         QStringList seen;
         for (const QJsonValue& v : api) {
@@ -4726,7 +4764,8 @@ private slots:
             // « event » (MCMC) et « combine » (produit) combinent les autres méthodes ; « density_file » écrit un fichier pour
             // le plugin Density ; « traces » lit les chaînes jointes ; « inverse » lit une courbe de référence ; « order » compare deux datations ;
             // « table » agit sur le tableau de datations joint ; « curve » évalue la courbe de ChronoModel jointe
-            if (!d.methodId.isEmpty() && !QStringList{ "event", "combine", "relation", "density_file", "inverse", "table", "curve", "expr" }.contains(d.methodId))
+            // « script » : programme JavaScript exécuté par SeldonH (ScriptRunner)
+            if (!d.methodId.isEmpty() && !QStringList{ "event", "combine", "relation", "density_file", "inverse", "table", "curve", "expr", "script", "r" }.contains(d.methodId))
                 QVERIFY2(seldon::MethodRegistry::instance().byId(d.methodId) != nullptr, qPrintable(d.name));
     }
 
@@ -4855,7 +4894,7 @@ private slots:
         const RemoteConfig cfg{ "http://x/v1", "", "m" };
         const QJsonObject b1 = QJsonDocument::fromJson(remote::buildChatBody(cfg, { { "user", "q" } }, {}, false, false,
                                                                            tools::schemaForApi(), QJsonArray{ am, tm })).object();
-        QCOMPARE(b1.value("tools").toArray().size(), 17);
+        QCOMPARE(b1.value("tools").toArray().size(), 19);
         QCOMPARE(b1.value("tool_choice").toString(), QString("auto"));
         QCOMPARE(b1.value("messages").toArray().size(), 3);
         const QJsonObject b2 = QJsonDocument::fromJson(remote::buildChatBody(cfg, { { "user", "q" } }, {}, false, false,
@@ -4898,7 +4937,7 @@ private slots:
 
         // 1re requête : outils déclarés
         const QJsonObject first = QJsonDocument::fromJson(srv.bodies_[0]).object();
-        QCOMPARE(first.value("tools").toArray().size(), 17);
+        QCOMPARE(first.value("tools").toArray().size(), 19);
 
         eng.submitToolResults({ { cs[0].id, cs[0].name, out.content } });
         QTRY_COMPARE_WITH_TIMEOUT(fin.count(), 1, 5000);
@@ -5141,6 +5180,7 @@ private slots:
         QVERIFY(picks(QString::fromUtf8("Peux-tu calibrer une date C14 et donner les HPD ?"), "09_outils_calcul", AppSettings().skillChars));
         QVERIFY(picks(QString::fromUtf8("quelle est la racine carrée de 2,37 et pourquoi ?"), "25_calculatrice", kMinBudget));
         QVERIFY(picks(QString::fromUtf8("crée un fichier de densité avec une loi log-normale"), "26_creer_densite", kMinBudget));
+        QVERIFY(picks(QString::fromUtf8("crée un fichier de densité avec une loi log-Student-t en âges BP"), "26_creer_densite", kMinBudget));
         // Fiche pertinente écartée faute de place : signalée.
         QStringList dropped;
         m.select(QString::fromUtf8("Peux-tu calibrer une date C14 et donner les HPD ?"), 500, {}, {}, &dropped);
@@ -6388,7 +6428,7 @@ private slots:
         QVERIFY(srv.handleLine("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").isEmpty());
         r = call("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}");
         const QJsonArray tl = r.value("result").toObject().value("tools").toArray();
-        QCOMPARE(tl.size(), int(seldon::tools::all().size()));
+        QCOMPARE(tl.size(), int(seldon::tools::all().size()) - 2);   // sans executer_script ni executer_r (propres à l'application)
         bool tracesFile = false, densityFolder = false;
         for (const QJsonValue& v : tl) {
             const QJsonObject t = v.toObject();
@@ -8367,6 +8407,567 @@ private slots:
         QVERIFY(!MethodRunner::chainHint(1, 3, true).contains(MethodRunner::calcDoneMarker()));
         QVERIFY(MethodRunner::chainHint(3, 3, true).contains(QStringLiteral("dernière étape")));
         QVERIFY(MethodRunner::chainHint(3, 3, false).contains(MethodRunner::calcDoneMarker()));
+    }
+
+    // Calculatrice : tableaux, calcul matriciel, valeurs et vecteurs propres, graphiques (30/11/2026). Valeurs de contrôle
+    // calculées à part avec numpy (eigh, eig, det, inv, percentile, histogram).
+    void calcMatricesGraphes()
+    {
+        Calculator c;
+        auto one = [&](const QString& e) { const auto l = c.evaluate(e); return l.isEmpty() ? Calculator::Line() : l.last(); };
+        auto near = [](const QVector<double>& a, const QVector<double>& b, double tol) {
+            if (a.size() != b.size()) return false;
+            for (int i = 0; i < a.size(); ++i) if (std::abs(a[i] - b[i]) > tol) return false;
+            return true;
+        };
+        // Écritures des tableaux.
+        Calculator::Line l = one("[1; 2; 3]");
+        QVERIFY(l.ok && l.rows == 1 && l.cols == 3 && l.matrix == (QVector<double>{ 1, 2, 3 }));
+        QVERIFY(one("[1,5; 2,5]").matrix == (QVector<double>{ 1.5, 2.5 }));
+        QVERIFY(one("[1, 2, 3]").matrix == (QVector<double>{ 1, 2, 3 }));
+        for (const char* m : { "[1 2; 3 4]", "[[1; 2]; [3; 4]]", "[1, 2; 3, 4]", "[[1, 2], [3, 4]]" }) {
+            l = one(QString::fromUtf8(m));
+            QVERIFY2(l.ok && l.rows == 2 && l.cols == 2 && l.matrix == (QVector<double>{ 1, 2, 3, 4 }), m);
+        }
+        QVERIFY(!one("[1 2; 3]").ok && !one("[]").ok);
+        QVERIFY(one("[0 -1; 1 0]").matrix == (QVector<double>{ 0, -1, 1, 0 }));             // signe collé : nouvel élément
+        QVERIFY(one("[1 - 2]").matrix == (QVector<double>{ -1 }) && one("[1-2]").matrix == (QVector<double>{ -1 }));
+        QVERIFY(one("[(1 -2) 3]").matrix == (QVector<double>{ -1, 3 }) && one("[sqrt(4) -1]").matrix == (QVector<double>{ 2, -1 }));
+        QVERIFY(c.isCalculation("[1; 2; 3]") && c.isCalculation("hist([1; 2; 3])") && c.isCalculation("m = [1 2\n 3 4]"));
+        QCOMPARE(c.evaluate("m = [1 2\n3 4]").size(), 1);                 // tableau sur plusieurs lignes : une instruction
+        // Opérations : somme, produit matriciel (numpy A @ D), nombre × matrice, puissance, inverse.
+        c.evaluate("A = [4 1 2; 1 3 0; 2 0 5]; D = [1 2 3; 4 5 6; 7 8 10]; Cx = [1 2 0; -2 1 0; 0 0 3]");
+        QVERIFY(one("A * D").matrix == (QVector<double>{ 22, 29, 38, 13, 17, 21, 37, 44, 56 }));
+        QVERIFY(one("produit_matrices(A; D)").matrix == one("A * D").matrix);
+        QVERIFY(one("A + D").matrix == (QVector<double>{ 5, 3, 5, 5, 8, 6, 9, 8, 15 }));
+        QVERIFY(one("somme_matrices(A; D)").matrix == one("A + D").matrix && one("somme(A; D)").matrix == one("A + D").matrix);
+        QVERIFY(one("A - A").matrix == QVector<double>(9, 0.0));
+        QVERIFY(one("2 * A / 2").matrix == one("A").matrix && one("-A").matrix.first() == -4);
+        QVERIFY(one("A^2").matrix == one("A * A").matrix);
+        QVERIFY(near(one("D^-1").matrix, { -2.0 / 3, -4.0 / 3, 1, -2.0 / 3, 11.0 / 3, -2, 1, -2, 1 }, 1e-12));
+        QVERIFY(near(one("inv(D)").matrix, one("D^-1").matrix, 0));
+        QVERIFY(near(one("inv(D) * D").matrix, one("identite(3)").matrix, 1e-12));
+        QVERIFY(std::abs(one("det(D)").value + 3.0) < 1e-12 && one("det(A)").value > 0);
+        QCOMPARE(one("trace(A)").value, 12.0);
+        l = one("A * [1; 2; 3]");                                         // liste prise en colonne
+        QVERIFY(l.ok && l.rows == 1 && l.matrix == (QVector<double>{ 12, 7, 17 }));
+        l = one("[1 2] * [1 2; 3 4; 5 6]");
+        QVERIFY(!l.ok && l.error.contains(QStringLiteral("produit impossible")));
+        QVERIFY(one("[1 2] + [1 2 3]").error.contains(QStringLiteral("tailles différentes")));
+        QVERIFY(one("inv([1 2; 2 4])").error.contains(QStringLiteral("singulière")));
+        QVERIFY(one("det([1 2 3])").error.contains(QStringLiteral("carrée")));
+        // Fonctions de tableaux.
+        QVERIFY(one("transpose([1 2 3; 4 5 6])").matrix == (QVector<double>{ 1, 4, 2, 5, 3, 6 }) && one("transpose([1 2 3; 4 5 6])").rows == 3);
+        QVERIFY(one("seq(0; 1; 0,25)").matrix == (QVector<double>{ 0, 0.25, 0.5, 0.75, 1 }));
+        QVERIFY(one("seq(5; 1)").matrix == (QVector<double>{ 5, 4, 3, 2, 1 }));
+        QCOMPARE(one("elt(D; 2; 3)").value, 6.0);
+        QCOMPARE(one("elt([7; 8; 9]; 2)").value, 8.0);
+        QVERIFY(one("ligne(D; 3)").matrix == (QVector<double>{ 7, 8, 10 }) && one("colonne(D; 1)").matrix == (QVector<double>{ 1, 4, 7 }));
+        QVERIFY(one("elt(D; 4; 1)").error.contains(QStringLiteral("indices commencent à 1")));
+        QVERIFY(one("diag([1; 2])").matrix == (QVector<double>{ 1, 0, 0, 2 }) && one("diag(D)").matrix == (QVector<double>{ 1, 5, 10 }));
+        QVERIFY(one("taille(D)").matrix == (QVector<double>{ 3, 3 }) && one("longueur([1; 2; 3; 4])").value == 4);
+        QVERIFY(one("zeros(2; 3)").rows == 2 && one("zeros(2; 3)").cols == 3);
+        // Statistiques et fonctions élément par élément.
+        QCOMPARE(one("moyenne([1; 2; 3; 4])").value, 2.5);
+        QCOMPARE(one("somme([1; 2; 3])").value, 6.0);
+        QCOMPARE(one("max(D)").value, 10.0);
+        QCOMPARE(one("mediane([5; 1; 3])").value, 3.0);
+        QVERIFY(one("sqrt([4; 9])").matrix == (QVector<double>{ 2, 3 }));
+        QVERIFY(one("ADtoBP([-499; 0])").matrix == (QVector<double>{ 2449, 1950 }));
+        QVERIFY(one("VGP([1; 2]; 3; 4; 5)").error.contains(QStringLiteral("n'accepte pas de tableau")));
+        QVERIFY(one("[1; 2] ± 3").error.contains(QStringLiteral("±")));
+        // Variables, ans, texte relisible.
+        c.evaluate("v = [1; 2; 3]");
+        QVERIFY(one("v * 2").matrix == (QVector<double>{ 2, 4, 6 }) && one("ans + 1").matrix == (QVector<double>{ 3, 5, 7 }));
+        QCOMPARE(Calculator::formatMatrix({ 1.5, 2, 3, 4 }, 2, 2), QStringLiteral("[[1,5; 2]; [3; 4]]"));
+        QVERIFY(one(Calculator::formatMatrix({ 1.5, 2, 3, 4 }, 2, 2)).matrix == (QVector<double>{ 1.5, 2, 3, 4 }));
+        QVERIFY(Calculator::shownResult(one("[1; 2]")).startsWith(QStringLiteral("liste de 2 valeurs")));
+        QVERIFY(Calculator::matrixHtml({ 1, 2, 3, 4 }, 2, 2).contains(QStringLiteral("<td align='right'>4</td>")));
+
+        // Valeurs et vecteurs propres : symétrique (Jacobi) et non symétrique (QR), comparés à numpy.
+        l = one("valeurs_propres(A)");
+        QVERIFY(l.ok && near(l.matrix, { 6.669079088282, 3.476023602918, 1.8548973088 }, 1e-11));
+        QVERIFY(l.details.contains(QStringLiteral("Jacobi")));
+        l = one("vecteurs_propres(A)");
+        QVERIFY(l.ok && l.rows == 3 && near(l.matrix, { 0.631178968776, 0.374361954783, 0.679313061986, 0.172026536793, 0.786435698751,
+                                                       -0.593233311917, 0.756320024866, -0.491296263512, -0.431981482759 }, 1e-11));
+        l = one("valeurs_propres(D)");
+        QVERIFY(l.ok && near(l.matrix, { 16.707493316125, 0.198246863397, -0.905740179522 }, 1e-10));
+        QVERIFY(l.details.contains(QStringLiteral("QR")));
+        l = one("vecteurs_propres(D)");
+        QVERIFY(l.ok && near(l.matrix, { 0.223513357728, -0.278296485981, 0.865845781429, 0.503945627526, 0.831846802205,
+                                         -0.085651201351, 0.834314439174, -0.480189507957, -0.492924897412 }, 1e-9));
+        // A v = λ v pour chaque colonne (vérification directe).
+        c.evaluate("V = vecteurs_propres(D); L = valeurs_propres(D)");
+        for (int k = 1; k <= 3; ++k) {
+            const auto av = one(QStringLiteral("D * colonne(V; %1)").arg(k)).matrix;
+            const auto lv = one(QStringLiteral("elt(L; %1) * colonne(V; %1)").arg(k)).matrix;
+            QVERIFY(near(av, lv, 1e-9));
+        }
+        l = one("valeurs_propres(Cx)");                                   // 3 et 1 ± 2i
+        QVERIFY(l.ok && near(l.matrix, { 3, 1, 1 }, 1e-12) && l.details.contains(QStringLiteral("1 + 2 i")) && l.details.contains(QStringLiteral("1 − 2 i")));
+        QVERIFY(one("vecteurs_propres(Cx)").error.contains(QStringLiteral("complexes")));
+        QVERIFY(one("E = [1 2]").error.contains(QStringLiteral("nom réservé")));     // « e » est la constante
+        QVERIFY(near(one("valeurs_propres([0 -1; 1 0])").matrix, { 0, 0 }, 1e-12));
+        QVERIFY(near(one("valeurs_propres(identite(4) * 2)").matrix, { 2, 2, 2, 2 }, 1e-12));
+        QVERIFY(near(one("valeurs_propres([2 1; 0 2])").matrix, { 2, 2 }, 1e-7));     // matrice défective
+
+        // Histogramme : règle de Freedman–Diaconis (numpy : 6 classes de 1,5 ; effectifs 3 3 3 0 0 1), classes données.
+        c.evaluate("x = [1; 2; 2; 3; 3; 3; 4; 4; 5; 10]");
+        l = one("hist(x)");
+        QVERIFY(l.ok && l.matrix == (QVector<double>{ 3, 3, 3, 0, 0, 1 }));
+        QVERIFY(l.details.contains(QStringLiteral("Freedman")) && l.details.contains(QStringLiteral("largeur 1,5")));
+        const QJsonObject hs = l.plot.value("series").toArray().at(0).toObject();
+        QVERIFY(hs.value("bars").toBool() && hs.value("barwidth").toDouble() == 1.5 && l.plot.value("xlabel").toString() == QLatin1String("x"));
+        QVERIFY(one("hist(x; 3)").matrix == (QVector<double>{ 6, 3, 1 }));                   // numpy : [6 3 1]
+        l = one("hist(x; 2; 0; 4)");
+        QVERIFY(l.matrix == (QVector<double>{ 1, 7 }) && l.details.contains(QStringLiteral("2 valeur(s) hors")));   // numpy : [1 7]
+        QVERIFY(one("hist(5; 5; 5)").matrix == (QVector<double>{ 3 }));
+        // Courbe X/Y avec erreurs, nuage.
+        c.evaluate("age = [100; 200; 300]; prof = [1,5; 2; 3,2]");
+        l = one("courbe(age; prof; 0,2)");
+        QJsonObject cs = l.plot.value("series").toArray().at(0).toObject();
+        QVERIFY(l.ok && l.value == 3 && cs.value("markers").toBool() && !cs.contains("xerr"));
+        QCOMPARE(cs.value("yerr").toArray().size(), 3);
+        QCOMPARE(l.plot.value("xlabel").toString(), QStringLiteral("age"));
+        QCOMPARE(l.plot.value("title").toString(), QStringLiteral("prof en fonction de age"));
+        l = one("courbe(age; prof; [10; 20; 30]; 0)");
+        cs = l.plot.value("series").toArray().at(0).toObject();
+        QVERIFY(cs.value("xerr").toArray().at(2).toDouble() == 30 && !cs.contains("yerr"));
+        l = one("nuage(age; prof; [10; 20; 30]; [0,1; 0,1; 0,1])");
+        cs = l.plot.value("series").toArray().at(0).toObject();
+        QVERIFY(cs.value("points").toBool() && cs.contains("xerr") && cs.contains("yerr"));
+        QVERIFY(one("courbe([1; 2]; [1; 2; 3])").error.contains(QStringLiteral("même longueur")));
+        QVERIFY(one("courbe(age; prof; [1; 2])").error.contains(QStringLiteral("liste de 3")));
+        // Boîtes à moustaches : quartiles de type 7 (numpy : 2,25 ; 3 ; 4), valeur isolée 10.
+        l = one("boxplot(x)");
+        QVERIFY(l.ok && l.value == 3.0);
+        QJsonObject b = l.plot.value("boxes").toArray().at(0).toObject();
+        QVERIFY(b.value("q1").toDouble() == 2.25 && b.value("median").toDouble() == 3 && b.value("q3").toDouble() == 4);
+        QVERIFY(b.value("low").toDouble() == 1 && b.value("high").toDouble() == 5 && b.value("outliers").toArray() == QJsonArray{ 10.0 });
+        l = one("boxplot(x; prof)");
+        QVERIFY(l.rows == 1 && l.cols == 2 && l.plot.value("boxes").toArray().at(1).toObject().value("name").toString() == QLatin1String("prof"));
+        // Graphiques lisibles par le panneau (barres, erreurs, boîtes) et vignettes.
+        for (const char* e : { "hist(x)", "courbe(age; prof; [10; 20; 30]; 0,2)", "nuage(age; prof)", "boxplot(x; prof)", "hist(7)" }) {
+            const QJsonObject pl = one(QString::fromUtf8(e)).plot;
+            CurveSpec spec;
+            QString perr;
+            QVERIFY2(CurveSpec::fromJson(pl, spec, &perr), qPrintable(QString::fromUtf8(e) + " : " + perr));
+            QVERIFY2(!FigurePanel::thumbnailJson(pl, 300, 1.0).isNull(), e);
+        }
+        CurveSpec bx;
+        QVERIFY(CurveSpec::fromJson(one("boxplot(x; prof)").plot, bx) && bx.boxes.size() == 2 && bx.boxes[0].outliers.size() == 1);
+        // Exemples de l'aide (sections « Tableaux et matrices » et « Graphiques ») : compris comme des calculs, sans erreur.
+        int nEx = 0;
+        for (const HelpView::Example& ex : HelpView::examples(HelpView::sourceHtml())) {
+            if (!ex.text.contains(QStringLiteral("[")) || !ex.text.contains(QStringLiteral("="))) continue;
+            Calculator h;
+            QVERIFY2(h.isCalculation(ex.text), qPrintable(ex.text));
+            const auto lines = h.evaluate(ex.text);
+            for (const auto& li : lines) QVERIFY2(li.ok, qPrintable(ex.text + " : " + li.error));
+            ++nEx;
+            if (ex.text.contains(QStringLiteral("hist(")) || ex.text.contains(QStringLiteral("courbe(")) || ex.text.contains(QStringLiteral("boxplot(")))
+                QVERIFY2(!lines.last().plot.isEmpty(), qPrintable(ex.text));
+        }
+        QCOMPARE(nEx, 5);
+        // Calcul demandé par le modèle : graphique dans le panneau, consigne de ne pas le décrire ; tableau dans la fiche.
+        RunOutcome o = MethodRunner::run({ QJsonObject{ { "method", "expr" }, { "expr", "hist([1; 2; 2; 3])" } },
+                                           QJsonObject{ { "method", "expr" }, { "expr", "valeurs_propres([2 0; 0 1])" } } });
+        QVERIFY(o.found && o.extraPlots.size() == 1 && o.promptBlock.contains(QStringLiteral("ne les décris pas")));
+        QVERIFY(o.promptBlock.contains(QStringLiteral("liste de 2 valeurs [2; 1]")) && o.noticeHtml.contains(QStringLiteral("<td align='right'>2</td>")));
+    }
+
+    // Programmes R (30/11/2026) : Rscript externe. Un faux Rscript (script shell) vérifie le déroulement sans R : tableau
+    // transmis, texte, tableaux, figures, erreur, délai, confirmation ; puis le vrai R s'il est installé.
+    void rScripts()
+    {
+        namespace sc = seldon::script;
+        namespace rs = seldon::rscript;
+        QVERIFY(rs::locate(QStringLiteral("/chemin/inexistant/Rscript")).isEmpty());
+        QCOMPARE(sc::plainCell(QStringLiteral("43,5")), QStringLiteral("43.5"));
+        QCOMPARE(sc::plainCell(QStringLiteral("\"1C\"")), QStringLiteral("1C"));
+        QCOMPARE(sc::plainCell(QStringLiteral("VRAI")), QStringLiteral("TRUE"));
+        QCOMPARE(sc::plainCell(QStringLiteral("NA")), QString());
+        QCOMPARE(sc::plainCell(QStringLiteral("−2,9")), QStringLiteral("-2.9"));
+        const QString pre = rs::prelude(QStringLiteral("/tmp/x"), true);
+        QVERIFY(pre.contains(QStringLiteral("read.delim(\"table.tsv\"")) && pre.contains(QStringLiteral("seldon_show <-")));
+        QVERIFY(pre.contains(QStringLiteral("seldon_fig_%02d_%%02d.svg")) && pre.contains(QStringLiteral("print.eval = TRUE")));
+        QVERIFY(rs::prelude(QStringLiteral("/tmp/x"), false).contains(QStringLiteral("table <- NULL")));
+
+        // Faux Rscript : comportement choisi par le contenu du programme.
+        QTemporaryDir fakeDir;
+        const QString fake = fakeDir.filePath(QStringLiteral("Rscript"));
+        {
+            QFile f(fake);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("#!/bin/sh\n"
+                    "if grep -q ERREUR programme.R; then echo 'Error in f() : objet introuvable' >&2; echo 'Execution halted' >&2; exit 1; fi\n"
+                    "if grep -q DORMIR programme.R; then sleep 5; fi\n"
+                    "echo 'bonjour'\n"
+                    "cat table.tsv\n"
+                    "printf 'Nom\\tInc\\n1C\\t43.5\\n' > seldon_table_01.tsv\n"
+                    "printf '<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"50\"><rect width=\"100\" height=\"50\" fill=\"red\"/></svg>' > seldon_fig_01_01.svg\n"
+                    "echo 'Warning message: attention' >&2\n"
+                    "exit 0\n");
+            f.close();
+            f.setPermissions(f.permissions() | QFileDevice::ExeOwner | QFileDevice::ExeUser);
+        }
+        QCOMPARE(rs::locate(fake), fake);
+        const sc::Input in = sc::inputFromGrid({ { "Nom", "Inc", "dec", "dec", "Ok" }, { "\"1C\"", "43,5", "1", "2", "VRAI" },
+                                                 { "2C", "NA", "3", "4", "FAUX" } }, QStringLiteral("mesures"));
+        rs::Options opt;
+        opt.rscript = fake;
+        opt.timeoutSec = 30;
+        rs::Output r = rs::run(QStringLiteral("plot(1)"), &in, &opt);
+        QVERIFY2(r.ok, qPrintable(r.error));
+        QVERIFY(r.text.startsWith(QStringLiteral("bonjour\n")));
+        QVERIFY(r.text.contains(QStringLiteral("Nom\tInc\tdec\tdec_2\tOk\n1C\t43.5\t1\t2\tTRUE\n2C\t\t3\t4\tFALSE")));   // tableau transmis
+        QCOMPARE(r.tables.size(), 1);
+        QCOMPARE(r.tables[0].headers, (QStringList{ "Nom", "Inc" }));
+        QCOMPARE(r.tables[0].rows.value(0), (QStringList{ "1C", "43.5" }));
+        QCOMPARE(r.figures.size(), 1);
+        QVERIFY(r.figures[0].svg && r.figures[0].data.startsWith("<svg"));
+        QVERIFY(r.warnings.contains(QStringLiteral("attention")));
+        r = rs::run(QStringLiteral("ERREUR"), &in, &opt);
+        QVERIFY(!r.ok && r.error.contains(QStringLiteral("objet introuvable")) && !r.error.contains(QStringLiteral("halted")));
+        opt.timeoutSec = 1;
+        QElapsedTimer t;
+        t.start();
+        r = rs::run(QStringLiteral("DORMIR"), &in, &opt);
+        QVERIFY(!r.ok && r.timedOut && r.error.contains(QStringLiteral("délai maximal de 1 s")));
+        QVERIFY(t.elapsed() < 4500);
+        opt.rscript.clear();
+        r = rs::run(QStringLiteral("plot(1)"), &in, &opt);
+        QVERIFY(!r.ok && r.error.contains(QStringLiteral("R introuvable")));
+
+        // Fiche : confirmation (programme du modèle), confiance (programme de l'utilisateur), figures dans le panneau.
+        opt.rscript = fake;
+        opt.timeoutSec = 30;
+        rs::setOptions(opt);
+        sc::install();
+        sc::setInput(in);
+        const QJsonObject req{ { "method", "r" }, { "code", "hist(table$Inc)" } };
+        rs::setConfirmHandler(nullptr);
+        RunOutcome o = MethodRunner::run({ req });
+        QVERIFY(o.found && o.error.contains(QStringLiteral("refusée")) && o.extraPlots.isEmpty());
+        QString asked;
+        rs::setConfirmHandler([&](const QString& c) { asked = c; return true; });
+        o = MethodRunner::run({ req });
+        QCOMPARE(asked, QStringLiteral("hist(table$Inc)"));
+        QVERIFY2(o.found && o.error.isEmpty(), qPrintable(o.error));
+        QCOMPARE(o.extraPlots.size(), 1);
+        QCOMPARE(o.extraPlots[0].value("image").toObject().value("format").toString(), QStringLiteral("svg"));
+        QVERIFY(o.noticeHtml.contains(QStringLiteral("<!--seldon-code:r:")) && o.noticeHtml.contains(QStringLiteral("<td>1C</td>")));
+        QVERIFY(o.promptBlock.contains(QStringLiteral("programme R")) && o.promptBlock.contains(QStringLiteral("Figures produites : 1")));
+        QCOMPARE(sc::codesIn(o.noticeHtml), QStringList{ QStringLiteral("hist(table$Inc)") });
+        QCOMPARE(sc::codeLanguagesIn(o.noticeHtml), QStringList{ QStringLiteral("r") });
+        asked.clear();
+        {
+            const rs::TrustUser trust;                           // programme écrit par l'utilisateur : pas de confirmation
+            o = MethodRunner::run({ req });
+        }
+        QVERIFY(asked.isEmpty() && o.error.isEmpty());
+        rs::setConfirmHandler([](const QString&) { return false; });
+        QVERIFY(MethodRunner::run({ req }).error.contains(QStringLiteral("refusée")));
+        {
+            ChatView v;
+            v.addNotice(o.noticeHtml);
+            QVERIFY(v.toHtml().contains(QStringLiteral("Voir le programme R")));
+            QCOMPARE(v.codeLanguageOf(0), QStringLiteral("r"));
+            QCOMPARE(sc::scriptQuestion(v.codeOf(0), v.codeLanguageOf(0)), QStringLiteral("```r\nhist(table$Inc)\n```"));
+        }
+        // Balise ```r : question de l'utilisateur et réponse du modèle ; outil ; serveur MCP.
+        const QVector<QJsonObject> uq = sc::scriptsInQuestion(QStringLiteral("```r\nplot(1)\n```"));
+        QVERIFY(uq.size() == 1 && uq[0].value("method").toString() == QLatin1String("r"));
+        const QVector<QJsonObject> mb = MethodRunner::extractCalcBlocks(QStringLiteral("Voici :\n```r\nplot(1)\n```\n"));
+        QVERIFY(mb.size() == 1 && mb[0].value("method").toString() == QLatin1String("r"));
+        QVERIFY(!MethodRunner::hideCalcBlocks(QStringLiteral("a\n```r\nplot(1)\n```\n"), false).contains(QStringLiteral("plot(1)")));
+        QVERIFY(tools::find(QStringLiteral("executer_r")));
+        for (const QJsonValue& v : McpServer::toolList())
+            QVERIFY(v.toObject().value("name").toString() != QLatin1String("executer_r"));
+        const QJsonObject badR{ { "method", "r" }, { "code", "x <- c(43.0017, 58.27); mean(x)" } };
+        QCOMPARE(provenance::checkRequest(badR, provenance::NumberPool(QStringLiteral("58,27"))).measures.size(), 1);
+
+        // Panneau de graphiques : onglet d'image, vignette, export dans le format d'origine ou converti.
+        {
+            FigurePanel fp;
+            QVERIFY(fp.addCurvesJson(o.extraPlots[0]));
+            QVERIFY(qobject_cast<ImageFigure*>(fp.lastCurves()));
+            QVERIFY(!FigurePanel::thumbnailJson(o.extraPlots[0], 300, 1.0).isNull());
+            QTemporaryDir outDir;
+            QVERIFY(fp.saveCurrentTo(outDir.filePath(QStringLiteral("f.svg"))));
+            QFile fs(outDir.filePath(QStringLiteral("f.svg")));
+            QVERIFY(fs.open(QIODevice::ReadOnly) && fs.readAll().startsWith("<svg"));
+            QVERIFY(fp.saveCurrentTo(outDir.filePath(QStringLiteral("f.png"))));
+            QVERIFY(!QImage(outDir.filePath(QStringLiteral("f.png"))).isNull());
+            QVERIFY(!fp.addCurvesJson(QJsonObject{ { "image", QJsonObject{ { "format", "png" }, { "data", "AAAA" } } } }));
+        }
+        rs::setConfirmHandler(nullptr);
+        sc::clearInput();
+
+        // Vrai R, s'il est installé : texte, tableau, figure SVG (ou PNG), erreur, exemples de l'aide.
+        const QString realR = rs::locate(QString());
+        if (realR.isEmpty()) QSKIP("R non installé : parties avec le vrai R non vérifiées");
+        rs::Options ro;
+        ro.rscript = realR;
+        ro.timeoutSec = 60;
+        r = rs::run(QStringLiteral("cat('N =', nrow(table), '\\n')\nprint(mean(table$Inc, na.rm = TRUE))\n"
+                                   "plot(table$dec, table$dec_2)\nhist(c(1, 2, 2, 3))\n"
+                                   "seldon_show(data.frame(Nom = table$Nom, Ok = table$Ok))\n"), &in, &ro);
+        QVERIFY2(r.ok, qPrintable(r.error));
+        QVERIFY(r.text.contains(QStringLiteral("N = 2")) && r.text.contains(QStringLiteral("[1] 43.5")));
+        QCOMPARE(r.tables.size(), 1);
+        QCOMPARE(r.tables[0].rows.value(1), (QStringList{ "2C", "FALSE" }));
+        QCOMPARE(r.figures.size(), 2);
+        for (const rs::Figure& f : r.figures) {
+            std::unique_ptr<ImageFigure> im(new ImageFigure(f.data, f.svg));
+            QVERIFY2(im->isValid(), qPrintable(f.name));
+        }
+        r = rs::run(QStringLiteral("cat('été\\n')\nstop('arrêt voulu')"), &in, &ro);
+        QVERIFY2(!r.ok && r.error.contains(QStringLiteral("arrêt voulu")), qPrintable(QStringLiteral("erreur : ") + r.error));
+        QVERIFY2(r.text.contains(QStringLiteral("été")), qPrintable(QStringLiteral("texte : ") + r.text));   // accents en UTF-8
+        QFile hf(QStringLiteral(":/help/aide.html"));
+        QVERIFY(hf.open(QIODevice::ReadOnly));
+        const QString help = QString::fromUtf8(hf.readAll());
+        static const QRegularExpression ins(QStringLiteral("href=\"seldon://insert\\?q=([^\"]*)\""));
+        int nR = 0;
+        const sc::Input mes = sc::inputFromGrid({ { "Nom", "Inc" }, { "1C", "60" }, { "2C", "62,5" }, { "3C", "NA" } }, QStringLiteral("m"));
+        for (auto m = ins.globalMatch(help); m.hasNext();) {
+            const QVector<QJsonObject> ex = sc::scriptsInQuestion(QUrl::fromPercentEncoding(m.next().captured(1).toLatin1()));
+            if (ex.isEmpty() || ex[0].value("method").toString() != QLatin1String("r")) continue;
+            ++nR;
+            const rs::Output e = rs::run(ex[0].value("code").toString(), &mes, &ro);
+            QVERIFY2(e.ok, qPrintable(e.error));
+            QVERIFY(!e.tables.isEmpty() && !e.figures.isEmpty());
+        }
+        QCOMPARE(nR, 2);
+    }
+
+    // Programmes JavaScript écrits par le modèle et exécutés par SeldonH (QJSEngine, 27/11/2026) : données du tableau,
+    // isolement, délai, fonctions de SeldonH, branchement (bloc ```script, outil executer_script), provenance, mise en forme.
+    void scripts()
+    {
+        namespace sc = seldon::script;
+        // Tableau collé du prompt réel du 27/11/2026 (export de mesures archéomagnétiques, en-têtes en double, virgules).
+        const QString pasted = QStringLiteral(
+            "Nom\tPasse en 0\tL1\tL1 dans echr inc\tdec\tL2 inc\tdec\tMAD\tInc\tDec\tARN\tPendage\n"
+            "\"1C\"\tVRAI\t\t0\t0\t0\t0\tNA\t43,0017674631598\t43,0145997675398\t16,581272052618\t-2.9\n"
+            "\"2C\"\tVRAI\t\t0\t0\t0\t0\tNA\t58,2745059012169\t41,3824051161873\t8,5817335107281\t-4.6\n"
+            "\"3C\"\tFAUX\t\t0\t0\t0\t0\t3,5\t56,9486302606001\t-17,8401002190906\t6,89850290850867\t-8.7\n");
+        const sc::Input in = sc::inputFromGrid(seldon::datatable::splitText(pasted), QStringLiteral("tableau collé"));
+        QCOMPARE(in.rows.size(), 3);
+        sc::Output o = sc::run(QStringLiteral(
+            "print(table.headers.join('|'));"
+            "const r = table.rows[0];"
+            "print(r.Nom, typeof r.Inc, r.Inc, r.MAD === null, r['Passe en 0'] === true, r.L1 === null, r.Pendage);"
+            "print(table.rows[2].MAD, table.rows[2]['Passe en 0'], table.cells[0][8]);"), &in);
+        QVERIFY2(o.ok, qPrintable(o.error));
+        const QStringList lines = o.text.trimmed().split('\n');
+        QCOMPARE(lines.size(), 3);
+        QCOMPARE(lines[0], QStringLiteral("Nom|Passe en 0|L1|L1 dans echr inc|dec|L2 inc|dec_2|MAD|Inc|Dec|ARN|Pendage"));
+        QCOMPARE(lines[1], QStringLiteral("1C number 43.0017674631598 true true true -2.9"));
+        QCOMPARE(lines[2], QStringLiteral("3.5 false 43,0017674631598"));
+
+        // show() : liste d'objets → tableau (clés réunies), liste de listes avec en-têtes, objet → nom / valeur.
+        o = sc::run(QStringLiteral("show(table.rows.filter(r => r.Inc > 50).map(r => ({Nom: r.Nom, Inc: r.Inc.toFixed(1)})));"
+                                   "show([[1, null], [2, 'b']], ['x', 'y']); show({n: 3});"), &in);
+        QVERIFY2(o.ok, qPrintable(o.error));
+        QCOMPARE(o.tables.size(), 3);
+        QCOMPARE(o.tables[0].headers, (QStringList{ "Nom", "Inc" }));
+        QCOMPARE(o.tables[0].rows.size(), 2);
+        QCOMPARE(o.tables[0].rows[1], (QStringList{ "3C", "56.9" }));
+        QCOMPARE(o.tables[1].rows[0], (QStringList{ "1", "" }));
+        QCOMPARE(o.tables[2].rows[0], (QStringList{ "n", "3" }));
+        // Valeur de la dernière instruction quand rien n'est affiché.
+        o = sc::run(QStringLiteral("table.rows.length * 2"), &in);
+        QCOMPARE(o.text.trimmed(), QStringLiteral("6"));
+
+        // Moyenne de Fisher (valeurs de contrôle calculées à part) et statistiques.
+        o = sc::run(QStringLiteral("const f = seldon.fisher([60, 62, 58, 61], [10, 12, 8, 15]);"
+                                   "print(f.n, f.inc.toFixed(4), f.dec.toFixed(4), f.k.toFixed(1), f.a95.toFixed(4));"
+                                   "const s = seldon.stats([1, 2, null, 3, 10]); print(s.n, s.mean, s.median, s.min, s.max, s.sd.toFixed(4));"));
+        QVERIFY2(o.ok, qPrintable(o.error));
+        QCOMPARE(o.text.trimmed().split('\n').value(0), QStringLiteral("4 60.2755 11.1605 1277.7 2.5714"));
+        QCOMPARE(o.text.trimmed().split('\n').value(1), QStringLiteral("4 4 2.5 1 10 4.0825"));
+        o = sc::run(QStringLiteral("seldon.fisher([60], [10])"));
+        QVERIFY(!o.ok && o.error.contains(QStringLiteral("deux directions")));
+        // Calculatrice de SeldonH.
+        o = sc::run(QStringLiteral("print(seldon.calc('sqrt(36)'), seldon.calc('ADtoBP(-499)'))"));
+        QVERIFY2(o.ok, qPrintable(o.error));
+        QCOMPARE(o.text.trimmed(), QStringLiteral("6 2449"));
+        o = sc::run(QStringLiteral("seldon.calc('sqrt(')"));
+        QVERIFY(!o.ok && o.error.contains(QStringLiteral("seldon.calc")));
+        // Tirages reproductibles : Math.random remplacé, graine 1 par défaut ; seed() change la suite.
+        const QString draw = QStringLiteral("print(Math.random(), seldon.normal(0, 1))");
+        QCOMPARE(sc::run(draw).text, sc::run(draw).text);
+        QVERIFY(sc::run(QStringLiteral("seldon.seed(7);") + draw).text != sc::run(draw).text);
+
+        // Isolement : ni réseau, ni fichiers, ni Qt, ni console de QML.
+        o = sc::run(QStringLiteral("print(typeof XMLHttpRequest, typeof require, typeof Qt, typeof console, typeof process)"));
+        QCOMPARE(o.text.trimmed(), QStringLiteral("undefined undefined undefined undefined undefined"));
+        // Erreurs : syntaxe (avec la ligne), exécution, boucle sans fin interrompue par le délai.
+        o = sc::run(QStringLiteral("let a = 1;\nlet b = ;"));
+        QVERIFY(!o.ok && o.error.contains(QStringLiteral("SyntaxError")));
+        o = sc::run(QStringLiteral("table.rows.length"));                        // pas de données : table vaut null
+        QVERIFY(!sc::hasOwnInput() && !o.ok && o.error.contains(QStringLiteral("TypeError")));
+        QElapsedTimer t;
+        t.start();
+        o = sc::run(QStringLiteral("while (true) {}"), nullptr, 300);
+        QVERIFY(!o.ok && o.error.contains(QStringLiteral("délai")));
+        QVERIFY(t.elapsed() < 3000);
+
+        // Branchement : bloc ```script dans la réponse, outil executer_script, gestionnaire de MethodRunner.
+        sc::setInput(in);
+        QVERIFY(sc::hasOwnInput() && sc::hasInput());
+        QVERIFY(sc::digest(in, 2000).contains(QStringLiteral("dec_2")));
+        sc::install();
+        const QString answer = QStringLiteral("Voici :\n```script\nshow(table.rows.map(r => ({Nom: r.Nom, Inc: r.Inc})));\n```\n");
+        const QVector<QJsonObject> blocks = MethodRunner::extractCalcBlocks(answer);
+        QCOMPARE(blocks.size(), 1);
+        QCOMPARE(blocks[0].value("method").toString(), QStringLiteral("script"));
+        qsizetype b0 = -1, b1 = -1;
+        QVERIFY(MethodRunner::lastCalcBlock(answer, &b0, &b1));
+        QVERIFY(!MethodRunner::hideCalcBlocks(answer, false).contains(QStringLiteral("show(")));
+        QVERIFY(MethodRunner::hideCalcBlocks(QStringLiteral("a\n```script\nshow(1"), false).contains(QStringLiteral("Préparation du calcul")));
+        RunOutcome ro = MethodRunner::run(blocks);
+        QVERIFY(ro.found && ro.error.isEmpty());
+        QVERIFY(ro.noticeHtml.contains(QStringLiteral("seldon://tablecsv?data=")));
+        QVERIFY(ro.noticeHtml.contains(QStringLiteral("<td>2C</td>")));
+        QVERIFY(ro.promptBlock.contains(QStringLiteral("DÉJÀ AFFICHÉES")));
+        QVERIFY(ro.promptBlock.contains(QStringLiteral("2C\t58.2745059012169")));
+        // Alias et clé du programme ; avec une autre demande (calculatrice) dans le même appel.
+        ro = MethodRunner::run({ QJsonObject{ { "method", "javascript" }, { "script", "print(1 + 1)" } },
+                                 QJsonObject{ { "method", "expr" }, { "expr", "sqrt(49)" } } });
+        QVERIFY(ro.found && ro.count == 2);
+        QVERIFY(ro.promptBlock.contains(QStringLiteral("= 7")) && ro.promptBlock.contains(QStringLiteral("2\n")));
+        ro = MethodRunner::run({ QJsonObject{ { "method", "script" }, { "code", "throw new Error('oups')" } } });
+        QVERIFY(ro.found && ro.error.contains(QStringLiteral("oups")) && ro.promptBlock.contains(QStringLiteral("Corrige le programme")));
+        // Outil distant : erreur rendue au modèle comme un échec ; schéma présent, absent du serveur MCP.
+        QVERIFY(tools::find(QStringLiteral("executer_script")));
+        tools::ToolOutcome to = tools::execute(QStringLiteral("executer_script"), QStringLiteral("{\"code\":\"print(table.rows.length)\"}"), DateFormat::BcAd);
+        QVERIFY(to.executed);
+        QVERIFY(to.content.contains(QStringLiteral("\n3\n")));
+        QCOMPARE(to.request.value("method").toString(), QStringLiteral("script"));
+        to = tools::execute(QStringLiteral("executer_script"), QStringLiteral("{\"code\":\"nope(\"}"), DateFormat::BcAd);
+        QVERIFY(!to.executed && to.content.contains(QStringLiteral("SyntaxError")));
+        for (const QJsonValue& v : McpServer::toolList())
+            QVERIFY(v.toObject().value("name").toString() != QLatin1String("executer_script"));
+
+        // Provenance : décimal ≥ 10 écrit en dur et absent des messages → refusé ; entiers, petits décimaux, valeurs citées : acceptés.
+        const QJsonObject bad{ { "method", "script" }, { "code", "const inc = [43.0017, 58.27]; print(inc[0] * 180 / Math.PI, 0.05, 1.96)" } };
+        const auto chk = provenance::checkRequest(bad, provenance::NumberPool(QStringLiteral("met en forme ce tableau 58,27")));
+        QCOMPARE(chk.measures.size(), 1);
+        QVERIFY(chk.measures.first().contains(QStringLiteral("43.0017")));
+        QVERIFY(provenance::checkRequest(bad, provenance::NumberPool(pasted + QStringLiteral(" 43.0017 58,27"))).measures.isEmpty());
+
+        // Mise en forme directe (sans modèle) : questions reconnues, colonnes vides masquées, export CSV.
+        for (const char* q : { "met en forme ce tableau", "mets en forme ce tableau :", "Mise en forme du tableau", "présente ce tableau",
+                               "format this table", "affiche le tableau" })
+            QVERIFY2(sc::asksLayout(QString::fromUtf8(q)), q);
+        for (const char* q : { "date ce tableau", "calcule la moyenne de Fisher", "trie le tableau", "forme du vase" })
+            QVERIFY2(!sc::asksLayout(QString::fromUtf8(q)), q);
+        const QString lay = sc::layoutHtml(in);
+        QVERIFY(lay.contains(QStringLiteral("Colonnes sans valeur, masquées")) && lay.contains(QStringLiteral(": L1.")));
+        QVERIFY(!lay.contains(QStringLiteral("<th>L1</th>")) && lay.contains(QStringLiteral("<th>Inc</th>")));
+        QVERIFY(lay.contains(QStringLiteral("<td>1C</td>")) && lay.contains(QStringLiteral("<td align='right'>43,0017674631598</td>")));
+        QVERIFY(lay.contains(QStringLiteral("seldon://tablecsv?data=")));
+
+        // Programme dans la fiche (30/11/2026) : repère invisible, replié dans la bulle, déplié en blanc sur noir avec
+        // Copier / Réexécuter ; toujours écrit dans l'export ; relu par codeOf.
+        const QString prog = QStringLiteral("show(table.rows.map(r => ({Nom: r.Nom, Inc: r.Inc})));");
+        RunOutcome withCode = MethodRunner::run({ QJsonObject{ { "method", "script" }, { "code", prog } } });
+        QVERIFY(withCode.noticeHtml.contains(QStringLiteral("<!--seldon-code:")));
+        QVERIFY(!withCode.noticeHtml.contains(QStringLiteral("r.Nom")));
+        QCOMPARE(sc::codesIn(withCode.noticeHtml), QStringList{ prog });
+        {
+            ChatView v;
+            v.addNotice(withCode.noticeHtml);
+            QString h = v.toHtml();
+            QVERIFY(h.contains(QStringLiteral("seldon://code/0")) && h.contains(QStringLiteral("Voir le programme")));
+            QVERIFY(!h.contains(QStringLiteral("r.Nom")) && !h.contains(QStringLiteral("Réexécuter")));
+            QCOMPARE(v.codeOf(0), prog);
+            QVERIFY(v.codeOf(0, 1).isEmpty() && v.codeOf(5).isEmpty());
+            v.toggleCode(0);
+            h = v.toHtml();
+            QVERIFY(h.contains(QStringLiteral("r.Nom")) && h.contains(QStringLiteral("#1e1e1e")));
+            QVERIFY(h.contains(QStringLiteral("seldon://copycode/0?k=0")) && h.contains(QStringLiteral("seldon://reruncode/0?k=0")));
+            QVERIFY(h.contains(QStringLiteral("Masquer le programme")));
+            v.toggleCode(0);
+            QVERIFY(!v.toHtml().contains(QStringLiteral("r.Nom")));
+            const QString exp = v.exportHtml();                 // export : programme écrit, sans liens
+            QVERIFY(exp.contains(QStringLiteral("Programme exécuté")) && exp.contains(QStringLiteral("r.Nom")));
+            QVERIFY(!exp.contains(QStringLiteral("seldon://code")));
+        }
+        // Réexécution : programme mis dans la question entre ```script et ```, retrouvé tel quel (modifié ou non).
+        const QString rq = sc::scriptQuestion(prog);
+        QCOMPARE(rq, QStringLiteral("```javascript\n") + prog + QStringLiteral("\n```"));
+        // Balises acceptées : ```javascript (forme normale), ```js, ```script ; obligatoires (code nu non exécuté).
+        for (const char* f : { "javascript", "JavaScript", "js", "script" })
+            QCOMPARE(sc::scriptsInQuestion(QStringLiteral("```%1\nprint(1)\n```").arg(QLatin1String(f))).size(), 1);
+        QVERIFY(sc::scriptsInQuestion(QStringLiteral("const a = [1, 2];\nshow(a.map(x => ({x})));")).isEmpty());
+        QVERIFY(sc::scriptsInQuestion(QStringLiteral("```python\nprint(1)\n```")).isEmpty());
+        for (const char* f : { "javascript", "js", "script" }) {
+            const QVector<QJsonObject> b = MethodRunner::extractCalcBlocks(QStringLiteral("x\n```%1\nprint(2)\n```\n").arg(QLatin1String(f)));
+            QVERIFY2(b.size() == 1 && b[0].value("method").toString() == QLatin1String("script"), f);
+            QVERIFY(!MethodRunner::hideCalcBlocks(QStringLiteral("x\n```%1\nprint(2)\n```\n").arg(QLatin1String(f)), false).contains(QStringLiteral("print(2)")));
+        }
+        QVERIFY(MethodRunner::extractCalcBlocks(QStringLiteral("x\n```python\nprint(2)\n```\n")).isEmpty());
+        const QVector<QJsonObject> uq = sc::scriptsInQuestion(QStringLiteral("refais-le :\n") + rq + QStringLiteral("\nmerci"));
+        QCOMPARE(uq.size(), 1);
+        QCOMPARE(uq[0].value("code").toString().trimmed(), prog);
+        QVERIFY(sc::scriptsInQuestion(QStringLiteral("```calcul\n{\"method\":\"c14\"}\n```")).isEmpty());
+        QVERIFY(MethodRunner::run(uq).error.isEmpty());
+        // Exemples de l'aide : exécutables tels quels (le premier sans tableau, le second sur le tableau collé).
+        {
+            QFile f(QStringLiteral(":/help/aide.html"));
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            const QString help = QString::fromUtf8(f.readAll());
+            static const QRegularExpression ins(QStringLiteral("href=\"seldon://insert\\?q=([^\"]*)\""));
+            int n = 0;
+            for (auto m = ins.globalMatch(help); m.hasNext();) {
+                const QString q = QUrl::fromPercentEncoding(m.next().captured(1).toLatin1());
+                const QVector<QJsonObject> ex = sc::scriptsInQuestion(q);
+                if (ex.isEmpty() || ex[0].value("method").toString() != QLatin1String("script")) continue;   // exemples R : test rScripts
+                ++n;
+                const sc::Input mes = sc::inputFromGrid({ { "Nom", "MAD", "Inc", "Dec" }, { "1C", "2,1", "60", "10" },
+                                                          { "2C", "4,9", "62", "12" }, { "3C", "7", "40", "80" }, { "4C", "NA", "58", "8" } },
+                                                        QStringLiteral("mesures"));
+                const sc::Output r = sc::run(ex[0].value("code").toString(), &mes);
+                QVERIFY2(r.ok, qPrintable(r.error));
+                QVERIFY(!r.tables.isEmpty());
+            }
+            QCOMPARE(n, 2);
+            const sc::Output r1 = sc::run(sc::scriptsInQuestion(QUrl::fromPercentEncoding(
+                ins.match(help, help.indexOf(QStringLiteral("programmes-ecrire"))).captured(1).toLatin1()))[0].value("code").toString());
+            QVERIFY2(r1.ok, qPrintable(r1.error));
+            QCOMPARE(r1.tables[0].rows.value(0), (QStringList{ "-499", "2449" }));
+        }
+        // Programmes gardés avec le tour (historique).
+        {
+            Conversation c;
+            c.id = "s";
+            StoredTurn st;
+            st.question = rq;
+            st.scripts = QJsonArray{ QJsonObject{ { "code", prog }, { "origine", "utilisateur" } } };
+            c.turns << st;
+            Conversation back;
+            QVERIFY(ConversationStore::fromJson(ConversationStore::toJson(c), back));
+            QCOMPARE(back.turns.value(0).scripts.at(0).toObject().value("code").toString(), prog);
+        }
+
+        // Sans données propres : le tableau de datations courant sert de données.
+        sc::clearInput();
+        QVERIFY(!sc::hasOwnInput());
+        seldon::datatable::Table dt = seldon::datatable::parseText(QStringLiteral("Nom\tÂge\tErreur\nLy-1\t2500\t30\nLy-2\t2600\t35\n"), QStringLiteral("t"));
+        QVERIFY(dt.datable() == 2);
+        seldon::datatable::setCurrent(dt);
+        o = sc::run(QStringLiteral("print(table.rows.map(r => r.Nom).join(','), seldon.stats(table.rows.map(r => r['Âge'])).mean)"));
+        QVERIFY2(o.ok, qPrintable(o.error));
+        QCOMPARE(o.text.trimmed(), QStringLiteral("Ly-1,Ly-2 2550"));
+        seldon::datatable::clear();
+        MethodRunner::setScriptHandler(nullptr);
+        ro = MethodRunner::run({ QJsonObject{ { "method", "script" }, { "code", "print(1)" } } });
+        QVERIFY(ro.found && ro.error.contains(QStringLiteral("indisponible")));
     }
 
     // Mode calculatrice : un simple calcul n'appelle pas de commentaire du modèle ; consigne « déjà affiché, ne recopie pas »

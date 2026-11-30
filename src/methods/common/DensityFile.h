@@ -42,9 +42,15 @@ SPDX-License-Identifier: GPL-3.0-or-later
 //   law     : normal (mean, sd) | lognormal (meanlog, sdlog — ou median, factor) | uniform (min, max)
 //             | triangular (min, mode, max) | trapezoidal (min, mode_min, mode_max, max)
 //             | exponential (mean ou rate) | gamma (shape + scale ou rate — ou mean + sd) | beta (alpha, beta, min, max)
+//             | logt (log-Student-t : log x = mu + sigma·T, T de Student à df degrés de liberté ; mu ou median)
 //   offset  : placement sur l'axe du temps, t = offset + x (0 par défaut) ;
+//   offset_bp (ou omega_bp) : origine en âge cal BP, à la place d'offset : âge = offset_bp − x (vers le présent),
+//             soit t = (1950 − offset_bp) + x ; c'est la convention d = Ω − θ de Buck (JAS 2026) ;
 //   reverse : vrai -> t = offset − x (une durée comptée vers le passé, ex. « au plus 50 ans avant 1200 ») ;
-//   tmin, tmax : bornes du fichier (années) ; sinon calculées (support de la loi ou quantiles extrêmes) ;
+//             avec offset_bp : âge = offset_bp + x ;
+//   tmin, tmax : bornes du fichier (années BC/AD) ; ou age_bp_min (âge BP le plus jeune -> tmax) et age_bp_max
+//             (le plus vieux -> tmin) ; sinon calculées (support de la loi ou quantiles extrêmes) ;
+//   Le fichier est toujours écrit en BC/AD (temps de ChronoModel, âge BP = 1950 − t).
 //   step ou points : pas de la grille (années) ou nombre de valeurs ; sinon ≈ 1 an (101 à 2001 valeurs) ;
 //   name    : nom du fichier (.csv ajouté) ; sinon construit d'après la loi.
 #pragma once

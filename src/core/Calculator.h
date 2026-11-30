@@ -56,9 +56,23 @@ SPDX-License-Identifier: GPL-3.0-or-later
 //   statistiques moyenne mediane ecart_type somme (mean median sd sum) sur une liste ; moy_ponderee (wmean) :
 //                moyenne pondérée par 1/σ² et test du χ² de Ward et Wilson (1978) au seuil de 5 %.
 //   séparateurs  une instruction par ligne ou séparées par « ; » ; arguments d'une fonction séparés par « ; » ou « , »
+//   tableaux     (30/11/2026) liste [1; 2; 3] (ou [1, 2, 3]) ; matrice [1 2; 3 4] (éléments séparés par des espaces, lignes
+//                par « ; ») ou [[1; 2]; [3; 4]] (une liste par ligne). Même règle que les arguments : s'il y a un « ; », la
+//                virgule est décimale ([1,5; 2,5]). Une liste est une ligne ; elle est prise en colonne si le produit l'exige.
+//                + − entre tableaux de même taille ; * produit matriciel (ou par un nombre) ; / par un nombre ; A^n (n entier,
+//                −1 = inverse). Fonctions : transpose inv det trace identite(n) zeros(l; c) diag seq(début; fin [; pas])
+//                longueur taille elt(A; i [; j]) ligne(A; i) colonne(A; j) produit_matrices somme_matrices
+//                valeurs_propres vecteurs_propres (symétrique : Jacobi ; sinon Hessenberg + QR, valeurs complexes signalées).
+//                Les statistiques (moyenne, somme, min…) prennent les éléments d'un tableau ; sqrt, ln, ADtoBP… s'appliquent
+//                à chaque élément.
+//   graphiques   (30/11/2026) dans le panneau de graphiques : hist(x [; classes [; min; max]]) (classes 0 ou absentes :
+//                Freedman–Diaconis, sinon Sturges) ; courbe(x; y [; ey]) ou courbe(x; y; ex; ey) : trait et points, barres
+//                d'erreur (nombre ou liste, 0 pour aucune) ; nuage(…) : mêmes arguments, points seuls ; boxplot(a [; b…]) :
+//                une boîte par liste (quartiles de type 7, comme R ; moustaches à 1,5 × l'écart interquartile).
 #pragma once
 
 #include <QHash>
+#include <QJsonObject>
 #include <QString>
 #include <QStringList>
 #include <QVector>
@@ -67,7 +81,14 @@ namespace seldon {
 
 class Calculator {
 public:
-    struct Value { double v = 0.0; double e = 0.0; };   // valeur et incertitude (1σ, 0 = exacte)
+    // Valeur et incertitude (1σ, 0 = exacte), ou tableau (rows × cols, éléments ligne par ligne dans m, sans incertitude).
+    struct Value {
+        double v = 0.0;
+        double e = 0.0;
+        QVector<double> m;
+        int rows = 0, cols = 0;
+        bool isMat() const { return rows > 0; }
+    };
 
     struct Line {
         QString expr;          // instruction telle qu'écrite
@@ -81,6 +102,12 @@ public:
         // principale ; `details` les présente (« F14C = 0,73255 ± 0,00273 »).
         QVector<QPair<QString, double>> parts;
         QString details;
+        // Résultat tableau (liste ou matrice) : éléments ligne par ligne ; rows = 0 pour un nombre.
+        QVector<double> matrix;
+        int rows = 0, cols = 0;
+        bool isMatrix() const { return rows > 0; }
+        // Graphique demandé (hist, courbe, nuage, boxplot) : JSON d'un bloc plot pour le panneau de graphiques (vide sinon).
+        QJsonObject plot;
     };
 
     // Le texte entier est-il un calcul ? (éventuellement précédé de « calcule », « combien font », « que vaut »… et suivi
@@ -105,6 +132,12 @@ public:
     // Incertitude à 2 chiffres significatifs ; valeur ± incertitude arrondies à la même décimale (« 620 ± 100 »).
     static QString formatErr(double e);
     static QString formatValue(double v, double e);
+    // Tableau en texte, relisible par la calculatrice : « [1; 2,5; 3] », « [[1; 2]; [3; 4]] ».
+    static QString formatMatrix(const QVector<double>& m, int rows, int cols);
+    // Tableau en HTML (fiche de résultat).
+    static QString matrixHtml(const QVector<double>& m, int rows, int cols);
+    // Résultat d'une ligne en texte : nombre ± erreur, ou tableau.
+    static QString shownResult(const Line& l);
     // Noms des fonctions reconnues (minuscules).
     static QStringList functionNames();
 

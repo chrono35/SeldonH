@@ -3551,14 +3551,60 @@ double MethodRunner::requestedLevel(const QString& question)
     return 0.0;
 }
 
-namespace { Calculator* gSharedCalc = nullptr; }
+namespace {
+// Bloc de programme dans un texte (30/11/2026) : ```javascript (forme normale), ```js, ou ```script (première forme). Le mot
+// du bloc nomme le langage, pour en accepter d'autres un jour (```python…) sans ambiguïté.
+bool scriptFence(const QString& lang)
+{
+    return lang.compare(QLatin1String("javascript"), Qt::CaseInsensitive) == 0 || lang.compare(QLatin1String("js"), Qt::CaseInsensitive) == 0
+           || lang.compare(QLatin1String("script"), Qt::CaseInsensitive) == 0;
+}
+// Bloc ```r : programme R, exécuté par Rscript externe (30/11/2026).
+bool rFence(const QString& lang) { return lang.compare(QLatin1String("r"), Qt::CaseInsensitive) == 0; }
+Calculator* gSharedCalc = nullptr;
+std::function<RunOutcome(const QJsonObject&, DateFormat)> gScriptHandler;
+}
 
 void MethodRunner::setSharedCalculator(Calculator* calc) { gSharedCalc = calc; }
+void MethodRunner::setScriptHandler(std::function<RunOutcome(const QJsonObject&, DateFormat)> handler) { gScriptHandler = std::move(handler); }
 
 RunOutcome MethodRunner::run(const QVector<QJsonObject>& requests, DateFormat fmt)
 {
     RunOutcome out;
     if (requests.isEmpty()) return out;
+
+    // Programmes JavaScript ({"method":"script","code":"…"}, 27/11/2026) : exécutés par SeldonH, puis les autres demandes.
+    {
+        QVector<QJsonObject> rest;
+        QVector<RunOutcome> scripts;
+        for (const QJsonObject& r : requests) {
+            const QJsonObject n = normalizeRequest(r);
+            const QString nm = n.value("method").toString();
+            if (nm != QLatin1String("script") && nm != QLatin1String("r")) { rest << r; continue; }
+            if (gScriptHandler) { scripts << gScriptHandler(n, fmt); continue; }
+            RunOutcome u;
+            u.found = true;
+            u.count = 1;
+            u.title = QStringLiteral("Traitement des données");
+            u.error = QStringLiteral("exécution des programmes indisponible dans cette version");
+            u.noticeHtml = cardMarker(u.title) + QStringLiteral("<p>⚠ %1.</p>").arg(u.error);
+            u.promptBlock = QStringLiteral("Programme non exécuté : %1. N'invente aucun résultat.\n").arg(u.error);
+            scripts << u;
+        }
+        if (!scripts.isEmpty()) {
+            RunOutcome o = rest.isEmpty() ? RunOutcome() : run(rest, fmt);
+            for (const RunOutcome& s : std::as_const(scripts)) {
+                if (!o.found) { o = s; continue; }
+                o.noticeHtml += s.noticeHtml;
+                o.promptBlock += QStringLiteral("\n") + s.promptBlock;
+                o.title = o.title.isEmpty() ? s.title : o.title + QStringLiteral(" ; ") + s.title;
+                o.count += s.count;
+                o.requests += s.requests;
+                if (o.error.isEmpty()) o.error = s.error;
+            }
+            return o;
+        }
+    }
 
     // Formules de la calculatrice ({"method":"expr","expr":"sqrt(36)"}, 16/11/2026) : le modèle de langage ne calcule
     // rien de tête, même une racine carrée. Calculées par Calculator, puis les autres demandes suivent.
@@ -3585,13 +3631,16 @@ RunOutcome MethodRunner::run(const QVector<QJsonObject>& requests, DateFormat fm
             QString h = QStringLiteral("<table cellspacing='0' cellpadding='3'>");
             QString p = shownCalcHeader();
             bool withErr = false;
+            QVector<QJsonObject> calcPlots;
             for (const Calculator::Line& l : std::as_const(lines)) {
-                const QString shown = Calculator::formatValue(l.value, l.uncertainty);
+                const QString shown = Calculator::shownResult(l);
+                const QString cell = l.isMatrix() ? QStringLiteral("= ") + Calculator::matrixHtml(l.matrix, l.rows, l.cols)
+                                                  : QStringLiteral("= <b>%1</b>").arg(shown);
                 h += QStringLiteral("<tr><td><code>%1</code></td><td>%2</td></tr>")
                          .arg(l.expr.toHtmlEscaped(),
-                              l.ok ? QStringLiteral("= <b>%1</b>%2").arg(shown, l.details.isEmpty() ? QString()
-                                                                         : QStringLiteral("<br><i>%1</i>").arg(l.details.toHtmlEscaped()))
+                              l.ok ? cell + (l.details.isEmpty() ? QString() : QStringLiteral("<br><i>%1</i>").arg(l.details.toHtmlEscaped()))
                                    : QStringLiteral("⚠ %1").arg(l.error.toHtmlEscaped()));
+                if (l.ok && !l.plot.isEmpty()) calcPlots << l.plot;      // hist, courbe, nuage, boxplot : panneau de graphiques
                 p += l.ok ? QStringLiteral("%1 = %2%3\n").arg(l.expr, shown, l.details.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(l.details))
                           : QStringLiteral("%1 : calcul impossible — %2\n").arg(l.expr, l.error);
                 withErr = withErr || (l.ok && l.uncertainty > 0);
@@ -3608,6 +3657,10 @@ RunOutcome MethodRunner::run(const QVector<QJsonObject>& requests, DateFormat fm
                 o.noticeHtml = cardMarker(o.title) + h;
                 o.promptBlock = p;
             }
+            o.extraPlots += calcPlots;
+            if (!calcPlots.isEmpty())
+                o.promptBlock += QStringLiteral("(%1 graphique(s) affiché(s) à l'utilisateur dans le panneau de graphiques : tu ne les vois pas, "
+                                                "ne les décris pas.)\n").arg(calcPlots.size());
             o.count += int(requests.size() - rest.size());
             return o;
         }
@@ -5513,12 +5566,17 @@ QJsonObject MethodRunner::normalizeRequest(QJsonObject o)
         { "courbe", "curve" }, { "courbes", "curve" }, { "curves", "curve" }, { "spline", "curve" }, { "splines", "curve" },
         { "courbe chronomodel", "curve" }, { "chronomodel curve", "curve" },
         { "expression", "expr" }, { "calculatrice", "expr" }, { "calculator", "expr" }, { "calc", "expr" },
-        { "formule", "expr" }, { "formula", "expr" }, { "arithmetique", "expr" } };
+        { "formule", "expr" }, { "formula", "expr" }, { "arithmetique", "expr" },
+        { "javascript", "script" }, { "js", "script" }, { "programme", "script" }, { "program", "script" },
+        { "rscript", "r" }, { "langage_r", "r" }, { "programme_r", "r" } };
     if (alias.contains(m)) m = alias.value(m);
     if (!m.isEmpty()) o["method"] = m;
     if (m == QLatin1String("expr"))                       // formule de la calculatrice : clé « expr »
         for (const char* k : { "expression", "formule", "formula" })
             if (!o.contains("expr") && o.value(k).isString()) { o["expr"] = o.value(k); o.remove(k); }
+    if (m == QLatin1String("script") || m == QLatin1String("r"))   // programme : clé « code »
+        for (const char* k : { "script", "program", "programme", "source", "js", "javascript" })
+            if (!o.contains("code") && o.value(k).isString()) { o["code"] = o.value(k); o.remove(k); }
 
     // Nombres écrits en texte.
     static const char* const numeric[] = { "age", "error", "delta_r", "delta_r_error", "ref_year", "min", "max", "inc", "dec", "alpha95",
@@ -5630,7 +5688,7 @@ QVector<JsonSpan> jsonSpans(const QString& t)
 bool isCalcRequest(const QJsonObject& raw)
 {
     const QString m = MethodRunner::normalizeRequest(raw).value("method").toString();
-    static const QStringList extra = { "event", "combine", "relation", "inverse", "density_file" };
+    static const QStringList extra = { "event", "combine", "relation", "inverse", "density_file", "script", "r" };
     return !m.isEmpty() && (extra.contains(m) || MethodRegistry::instance().byId(m));
 }
 
@@ -5638,14 +5696,15 @@ bool isCalcRequest(const QJsonObject& raw)
 
 bool MethodRunner::lastCalcBlock(const QString& md, qsizetype* start, qsizetype* end)
 {
-    static const QRegularExpression block(QStringLiteral("^[ \\t]*```[ \\t]*(calcul|json)[ \\t]*\\n(.*?)^[ \\t]*```[ \\t]*$"),
+    static const QRegularExpression block(QStringLiteral("^[ \\t]*```[ \\t]*(calcul|json|javascript|js|script|r)[ \\t]*\\n(.*?)^[ \\t]*```[ \\t]*$"),
                                           QRegularExpression::DotMatchesEverythingOption | QRegularExpression::MultilineOption |
                                           QRegularExpression::CaseInsensitiveOption);
     bool found = false;
     auto it = block.globalMatch(md);
     while (it.hasNext()) {
         const auto m = it.next();
-        bool calc = m.captured(1).compare(QLatin1String("calcul"), Qt::CaseInsensitive) == 0;
+        bool calc = m.captured(1).compare(QLatin1String("calcul"), Qt::CaseInsensitive) == 0
+                    || scriptFence(m.captured(1)) || rFence(m.captured(1));
         if (!calc) for (const QJsonObject& o : objectsOfBlock(m.captured(2))) calc = calc || isCalcRequest(o);
         if (!calc) continue;
         found = true;
@@ -5660,7 +5719,7 @@ QString MethodRunner::hideCalcBlocks(const QString& md, bool showJson, const QSt
     if (showJson) return md;
     const QString note = noteIn.isEmpty() ? QStringLiteral("*Calcul confié à SeldonH.*") : noteIn;
     // 1. Blocs ```calcul, et ```json qui contiennent une demande de calcul (pas un modèle ChronoModel).
-    static const QRegularExpression block(QStringLiteral("^[ \\t]*```[ \\t]*(calcul|json)[ \\t]*\\n(.*?)^[ \\t]*```[ \\t]*$"),
+    static const QRegularExpression block(QStringLiteral("^[ \\t]*```[ \\t]*(calcul|json|javascript|js|script|r)[ \\t]*\\n(.*?)^[ \\t]*```[ \\t]*$"),
                                           QRegularExpression::DotMatchesEverythingOption | QRegularExpression::MultilineOption |
                                           QRegularExpression::CaseInsensitiveOption);
     QString out;
@@ -5668,7 +5727,8 @@ QString MethodRunner::hideCalcBlocks(const QString& md, bool showJson, const QSt
     auto it = block.globalMatch(md);
     while (it.hasNext()) {
         const auto m = it.next();
-        bool calc = m.captured(1).compare(QLatin1String("calcul"), Qt::CaseInsensitive) == 0;
+        bool calc = m.captured(1).compare(QLatin1String("calcul"), Qt::CaseInsensitive) == 0
+                    || scriptFence(m.captured(1)) || rFence(m.captured(1));
         if (!calc) for (const QJsonObject& o : objectsOfBlock(m.captured(2))) calc = calc || isCalcRequest(o);
         if (!calc) continue;
         out += md.mid(pos, m.capturedStart() - pos) + note;
@@ -5676,7 +5736,7 @@ QString MethodRunner::hideCalcBlocks(const QString& md, bool showJson, const QSt
     }
     QString rest = md.mid(pos);
     // Bloc ```calcul encore ouvert (réponse en cours) : rien de partiel à l'écran.
-    static const QRegularExpression open(QStringLiteral("^[ \\t]*```[ \\t]*calcul[ \\t]*$"), QRegularExpression::MultilineOption | QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression open(QStringLiteral("^[ \\t]*```[ \\t]*(?:calcul|javascript|js|script|r)[ \\t]*$"), QRegularExpression::MultilineOption | QRegularExpression::CaseInsensitiveOption);
     if (const auto mo = open.match(rest); mo.hasMatch()) rest = rest.left(mo.capturedStart()) + QStringLiteral("*Préparation du calcul…*");
     out += rest;
     // 2. JSON de calcul écrit dans le texte, sans balise : retiré (l'utilisateur n'a pas à écrire de requête).
@@ -5694,11 +5754,17 @@ QString MethodRunner::hideCalcBlocks(const QString& md, bool showJson, const QSt
 QVector<QJsonObject> MethodRunner::extractCalcBlocks(const QString& answer)
 {
     QVector<QJsonObject> out;
-    static const QRegularExpression re("^[ \\t]*```[ \\t]*(calcul|json)[ \\t]*\\n(.*?)^[ \\t]*```",
+    static const QRegularExpression re("^[ \\t]*```[ \\t]*(calcul|json|javascript|js|script|r)[ \\t]*\\n(.*?)^[ \\t]*```",
                                        QRegularExpression::DotMatchesEverythingOption | QRegularExpression::MultilineOption);
     auto it = re.globalMatch(answer);
     while (it.hasNext()) {
         const auto mm = it.next();
+        // Bloc ```javascript (ou ```script, ```js) : programme JavaScript exécuté par SeldonH (le texte du bloc est le programme).
+        if (scriptFence(mm.captured(1)) || rFence(mm.captured(1))) {
+            if (out.size() < 6 && !mm.captured(2).trimmed().isEmpty())
+                out << QJsonObject{ { "method", rFence(mm.captured(1)) ? "r" : "script" }, { "code", mm.captured(2) } };
+            continue;
+        }
         const bool calcFence = mm.captured(1) == QLatin1String("calcul");
         for (const QJsonObject& raw : objectsOfBlock(mm.captured(2))) {
             if (out.size() >= 6) break;
@@ -5706,7 +5772,7 @@ QVector<QJsonObject> MethodRunner::extractCalcBlocks(const QString& answer)
             if (raw.value("method").toString().isEmpty() && !(calcFence && raw.contains("plugin_id"))) continue;
             const QJsonObject o = normalizeRequest(raw);
             const QString m = o.value("method").toString();
-            static const QStringList extra = { "event", "combine", "relation", "inverse", "density_file", "expr" };
+            static const QStringList extra = { "event", "combine", "relation", "inverse", "density_file", "expr", "script", "r" };
             if (!calcFence && !extra.contains(m) && !MethodRegistry::instance().byId(m)) continue;
             out << o;
         }

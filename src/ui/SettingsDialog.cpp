@@ -27,6 +27,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 --------------------------------------------------------------------- */
 
 #include "SettingsDialog.h"
+#include "../core/RRunner.h"
 
 #include "../core/AutoTune.h"
 #include "../core/ChatText.h"
@@ -348,6 +349,31 @@ SettingsDialog::SettingsDialog(const AppSettings& s, QWidget* parent) : QDialog(
                              "0,001 ka pour une incertitude de 0,02 ka."));
     form->addRow(tr("Décimales"), decimals_);
 
+    // Programmes R (30/11/2026) : Rscript externe, s'il est installé sur cet ordinateur.
+    form->addRow(tr("Rscript (programmes R)"), row(rscript_, s.rscriptPath, &SettingsDialog::browseRscript));
+    rscript_->setPlaceholderText(tr("Recherche automatique"));
+    rscript_->setToolTip(tr("Chemin du programme Rscript, pour exécuter les programmes R (blocs ```r). Laissez vide : SeldonH le cherche "
+                            "dans le PATH et aux emplacements habituels (R.framework sur macOS, C:\\Program Files\\R sous Windows, "
+                            "/usr/bin sous Linux). R n'est pas fourni avec SeldonH."));
+    rStatus_ = new QLabel;
+    rStatus_->setWordWrap(true);
+    auto updateR = [this] {
+        const QString found = rscript::locate(rscript_->text().trimmed());
+        rStatus_->setText(found.isEmpty() ? tr("<small>⚠ Rscript introuvable : les programmes R ne pourront pas être exécutés.</small>")
+                                          : tr("<small>Rscript utilisé : %1</small>").arg(found.toHtmlEscaped()));
+    };
+    connect(rscript_, &QLineEdit::textChanged, this, updateR);
+    updateR();
+    form->addRow(QString(), rStatus_);
+    rTimeout_ = new QSpinBox;
+    rTimeout_->setRange(5, 3600);
+    rTimeout_->setSingleStep(10);
+    rTimeout_->setSuffix(tr(" s"));
+    rTimeout_->setValue(s.rTimeout);
+    rTimeout_->setToolTip(tr("Au-delà, le programme R est arrêté. R met une à deux secondes à démarrer ; un calcul lourd (MCMC, "
+                             "simulations) peut demander davantage. On peut aussi l'arrêter à la main pendant l'exécution."));
+    form->addRow(tr("Délai maximal d'un programme R"), rTimeout_);
+
     userPrompt_ = new QPlainTextEdit(s.userPrompt);
     userPrompt_->setPlaceholderText(tr("Consignes ajoutées à chaque question, par exemple :\n"
                                        "• Réponds en trois phrases au maximum.\n"
@@ -640,6 +666,8 @@ AppSettings SettingsDialog::settings() const
     a.remoteToolsMode = remoteToolsMode_->currentData().toString();
     a.userPrompt  = QString::fromStdString(trimUserPrompt(userPrompt_->toPlainText().toStdString()));
     a.keepHistory = keepHistory_->isChecked();
+    a.rscriptPath = rscript_->text().trimmed();
+    a.rTimeout    = rTimeout_->value();
     return a;
 }
 
@@ -648,6 +676,19 @@ void SettingsDialog::browseModel()
     const QString f = QFileDialog::getOpenFileName(this, tr("Choisir un modèle GGUF"), model_->text(),
                                                    tr("Modèles GGUF (*.gguf)"));
     if (!f.isEmpty()) model_->setText(f);
+}
+
+void SettingsDialog::browseRscript()
+{
+    const QString start = rscript_->text().isEmpty() ? rscript::locate(QString()) : rscript_->text();
+    const QString f = QFileDialog::getOpenFileName(this, tr("Choisir le programme Rscript"), start,
+#ifdef Q_OS_WIN
+                                                   tr("Rscript (Rscript.exe)")
+#else
+                                                   tr("Rscript (Rscript);;Tous les fichiers (*)")
+#endif
+    );
+    if (!f.isEmpty()) rscript_->setText(f);
 }
 
 void SettingsDialog::browseSkills()

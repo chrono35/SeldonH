@@ -345,13 +345,15 @@ QVector<ToolDef> build()
 
     v.append({ "creer_densite",
                QStringLiteral("Crée un fichier de densité tabulée (CSV) pour le plugin Density de ChronoModel à partir d'une loi classique, "
-                              "placée sur l'axe du temps : t = offset + x, ou t = offset − x avec reverse (durée comptée vers le passé). "
+                              "placée sur l'axe du temps : t = offset + x, ou t = offset − x avec reverse (durée comptée vers le passé) ; origine en âge "
+                              "cal BP avec offset_bp (âge = offset_bp − x, convention d = Ω − θ). Le fichier est écrit en BC/AD. "
                               "Renvoie la description, les HPD et le nom du fichier ; l'utilisateur l'enregistre avec un lien. "
                               "N'invente aucun paramètre : demande-les."),
                schema({ { "law", str(QStringLiteral("Loi : normal (mean, sd), lognormal (meanlog et sdlog, ou median et factor), uniform (min, max), "
                                                     "triangular (min, mode, max), trapezoidal (min, mode_min, mode_max, max), exponential (mean ou "
-                                                    "rate), gamma (shape et scale, ou mean et sd), beta (alpha, beta, sur [min ; max])."),
-                                     { "normal", "lognormal", "uniform", "triangular", "trapezoidal", "exponential", "gamma", "beta" }) },
+                                                    "rate), gamma (shape et scale, ou rate, ou mean et sd), beta (alpha, beta, sur [min ; max]), logt "
+                                                    "(log-Student-t : mu, sigma, df)."),
+                                     { "normal", "lognormal", "uniform", "triangular", "trapezoidal", "exponential", "gamma", "beta", "logt" }) },
                         { "mean", num(QStringLiteral("Moyenne (normal, exponential, gamma).")) },
                         { "sd", num(QStringLiteral("Écart-type (normal, gamma).")) },
                         { "meanlog", num(QStringLiteral("Moyenne de ln x (lognormal).")) },
@@ -368,11 +370,18 @@ QVector<ToolDef> build()
                         { "scale", num(QStringLiteral("Paramètre d'échelle (gamma).")) },
                         { "alpha", num(QStringLiteral("Premier paramètre de forme (beta).")) },
                         { "beta", num(QStringLiteral("Second paramètre de forme (beta).")) },
-                        { "offset", num(QStringLiteral("Décalage sur l'axe du temps (année) : t = offset + x. 0 par défaut.")) },
+                        { "mu", num(QStringLiteral("Position de log x (logt).")) },
+                        { "sigma", num(QStringLiteral("Échelle de log x, > 0 (logt).")) },
+                        { "df", num(QStringLiteral("Degrés de liberté de la loi de Student, > 0 (logt).")) },
+                        { "offset", num(QStringLiteral("Décalage sur l'axe du temps (année BC/AD) : t = offset + x. 0 par défaut.")) },
+                        { "offset_bp", num(QStringLiteral("Origine en âge cal BP, à la place d'offset (ex. borne Ω d'un article en BP) : "
+                                                          "âge = offset_bp − x (x compté vers le présent) ; avec reverse, âge = offset_bp + x.")) },
                         { "reverse", QJsonObject{ { "type", "boolean" },
                                                   { "description", QStringLiteral("Vrai : t = offset − x (une durée comptée vers le passé depuis offset).") } } },
                         { "tmin", num(QStringLiteral("Début du fichier (année). Facultatif : calculé d'après la loi.")) },
                         { "tmax", num(QStringLiteral("Fin du fichier (année). Facultatif.")) },
+                        { "age_bp_min", num(QStringLiteral("Âge cal BP le plus jeune du fichier (fin), à la place de tmax. Facultatif.")) },
+                        { "age_bp_max", num(QStringLiteral("Âge cal BP le plus vieux du fichier (début), à la place de tmin. Facultatif.")) },
                         { "step", num(QStringLiteral("Pas de la grille en années. Facultatif (≈ 1 an).")) },
                         { "points", num(QStringLiteral("Nombre de valeurs, à la place de step. Facultatif.")) },
                         { "name", str(QStringLiteral("Nom du fichier (.csv ajouté). Facultatif.")) } },
@@ -418,11 +427,42 @@ QVector<ToolDef> build()
                               "utiliser pour TOUT calcul numérique, même simple (racine carrée, moyenne, différence de deux années) : "
                               "ne calcule jamais de tête. Nombres recopiés de l'utilisateur."),
                schema({ { "expr", str(QStringLiteral("Formule, ex. « sqrt(36) », « (2450 - 2310) / 2 », « 2^10 », « ln(2) », "
-                                                     "« ADtoBP(-499) », « moyenne(12; 15; 18) », « W 00° 05' 52'' » ou « dms(48; 6; 51) » (en degrés décimaux), « DDtoDMS(-0.0978) », « rad(45) » (degrés → radians), « deg(1.2) » (radians → degrés). Fonctions : sqrt racine exp ln log "
-                                                     "log10 abs round floor ceil min max sin cos tan asin acos atan rad deg, ^ pour la "
+                                                     "« ADtoBP(-499) », « moyenne(12; 15; 18) », « W 00° 05' 52'' » ou « dms(48; 6; 51) » (en degrés décimaux), « DDtoDMS(-0.0978) », « rad(45) » (degrés → radians), « deg(1.2) » (radians → degrés), « ReducGAD(I; latSite; latRef) » (inclinaison réduite au site de référence, latitudes en degrés décimaux recopiées de l'utilisateur), « ReducVGP(latSite; lonSite; D; I; latRef; lonRef) », « ReducVADM(F; latSite; latRef) ». Fonctions : sqrt racine exp ln log "
+                                                     "log10 abs round floor ceil min max sin cos tan asin acos atan rad deg IGAD ReducGAD VGP VGPtoDI ReducVGP VADM VDM VADMtoF ReducVADM, ^ pour la "
                                                      "puissance ; arguments séparés par « ; ».")) } },
                       { "expr" }),
                "expr" });
+
+    v.append({ "executer_script",
+               QStringLiteral("Exécute un petit programme JavaScript sur l'ordinateur de l'utilisateur, pour METTRE EN FORME, "
+                              "CONVERTIR, FILTRER, TRIER, REGROUPER ou CALCULER sur un tableau collé ou joint (n'importe quelles "
+                              "données : mesures, coordonnées…) ou une liste de valeurs. Le tableau est dans la variable « table » : "
+                              "table.headers (noms des colonnes, uniques), table.rows (un objet par ligne, nombres déjà lus, cases "
+                              "vides ou NA → null), table.cells (textes bruts). Afficher : print(…) pour du texte, show(liste "
+                              "d'objets) ou show(liste de listes, en-têtes) pour un tableau (export CSV proposé). Fonctions de SeldonH : "
+                              "seldon.calc(\"formule de la calculatrice\"), seldon.fisher(inclinaisons, déclinaisons) → {n, inc, "
+                              "dec, R, k, a95}, seldon.stats(valeurs) → {n, sum, mean, sd, median, min, max}, seldon.seed(n), "
+                              "seldon.random(), seldon.normal(m, s). Ni fichiers ni réseau. Lis les valeurs dans « table » : ne "
+                              "recopie jamais les données dans le programme. Si la demande se comprend de plusieurs façons, "
+                              "n'appelle pas l'outil : demande d'abord à l'utilisateur ce qu'il veut obtenir."),
+               schema({ { "code", str(QStringLiteral("Programme JavaScript complet, ex. « show(table.rows.filter(r => r.MAD < 5)"
+                                                     ".map(r => ({Nom: r.Nom, Inc: r.Inc, Dec: r.Dec}))) »")) } },
+                      { "code" }),
+               "script" });
+
+    v.append({ "executer_r",
+               QStringLiteral("Exécute un programme R avec le logiciel R installé sur l'ordinateur de l'utilisateur (Rscript ; "
+                              "l'utilisateur confirme chaque exécution). SEULEMENT si l'utilisateur demande R, un paquet R "
+                              "(ggplot2, rcarbon, ArchaeoPhases…) ou un graphique statistique que seul R sait faire ; sinon "
+                              "préfère executer_script (JavaScript). Le tableau gardé par SeldonH est le data.frame « table » "
+                              "(colonnes aux noms exacts, nombres déjà lus, NA pour les cases vides). Afficher : cat()/print() "
+                              "pour du texte, seldon_show(data.frame) pour un tableau (export CSV proposé) ; chaque graphique "
+                              "(plot, hist, ggplot…) est affiché dans le panneau de graphiques. N'installe aucun paquet ; ne "
+                              "recopie jamais les données dans le programme. Si la demande se comprend de plusieurs façons, "
+                              "demande d'abord à l'utilisateur ce qu'il veut obtenir."),
+               schema({ { "code", str(QStringLiteral("Programme R complet, ex. « hist(table$Inc, main = \"Inclinaisons\") »")) } },
+                      { "code" }),
+               "r" });
 
     v.append({ "courbes_disponibles",
                QStringLiteral("Liste les courbes de référence connues de SeldonH (calibration 14C, F14C bombe, archéomagnétisme, plugin "
@@ -433,7 +473,8 @@ QVector<ToolDef> build()
 
     // Niveau de confiance facultatif, commun à toutes les datations.
     for (ToolDef& d : v) {
-        if (d.methodId.isEmpty() || d.methodId == QLatin1String("density_file") || d.methodId == QLatin1String("expr")) continue;
+        if (d.methodId.isEmpty() || d.methodId == QLatin1String("density_file") || d.methodId == QLatin1String("expr")
+            || d.methodId == QLatin1String("script") || d.methodId == QLatin1String("r")) continue;
         QJsonObject props = d.parameters.value("properties").toObject();
         // Calculs qui ne sont pas des datations : seulement le niveau de confiance.
         const bool notDating = d.name == QLatin1String("analyser_traces") || d.methodId == QLatin1String("inverse")
@@ -628,6 +669,8 @@ ToolOutcome execute(const QString& name, const QString& argumentsJson, DateForma
     r.executed = r.run.found;
     r.request = req;
     r.content = r.run.promptBlock;
+    // Programme en erreur : rendu au modèle comme un échec, pour qu'il le corrige (fiche d'erreur non affichée).
+    if (!r.run.error.isEmpty()) r.executed = false;
     return r;
 }
 

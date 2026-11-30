@@ -52,6 +52,9 @@ SPDX-License-Identifier: GPL-3.0-or-later
 #include <QMenuBar>
 #include <QInputDialog>
 #include <QMessageBox>
+#include <QEventLoop>
+#include <QProcess>
+#include <QProgressDialog>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QRegularExpression>
@@ -77,6 +80,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
 #include "src/core/Provenance.h"
 #include "src/core/Stratigraphy.h"
 #include "src/core/DecisionTree.h"
+#include "src/core/ScriptRunner.h"
+#include "src/core/RRunner.h"
 #include "src/core/Report.h"
 #include "src/core/DocxWriter.h"
 #include "src/core/ChronoResults.h"
@@ -110,6 +115,40 @@ MainWindow::MainWindow(QWidget *parent)
     resize(1280, 800);
     // Formules « expr » du modèle de langage : même calculatrice que la conversation (« ans », variables).
     MethodRunner::setSharedCalculator(&calc_);
+    // Programmes JavaScript écrits par le modèle (mise en forme, conversion, filtrage, calculs sur un tableau) : SeldonH
+    // les exécute (QJSEngine, isolé : ni fichiers ni réseau) et affiche le résultat (27/11/2026).
+    seldon::script::install();
+    // Programmes R (30/11/2026) : Rscript externe (Préférences : chemin et délai maximal). Un programme écrit par le modèle
+    // est montré et confirmé avant d'être exécuté (R a accès aux fichiers) ; pendant l'exécution, « Arrêter » est proposé.
+    applyROptions();
+    seldon::rscript::setConfirmHandler([this](const QString& code) {
+        QMessageBox box(QMessageBox::Question, tr("Exécuter un programme R ?"),
+                        tr("L'assistant demande d'exécuter ce programme R sur votre ordinateur (R a accès à vos fichiers). "
+                           "Vérifiez-le avant d'accepter.<br><br>Le programme est visible avec « Afficher les détails »."),
+                        QMessageBox::Yes | QMessageBox::No, this);
+        box.setTextFormat(Qt::RichText);
+        box.setDetailedText(code.trimmed());
+        box.setDefaultButton(QMessageBox::No);
+        box.button(QMessageBox::Yes)->setText(tr("Exécuter"));
+        box.button(QMessageBox::No)->setText(tr("Refuser"));
+        return box.exec() == QMessageBox::Yes;
+    });
+    seldon::rscript::setWaitHandler([this](QProcess* p) {
+        QProgressDialog dlg(tr("Exécution du programme R…"), tr("Arrêter"), 0, 0, this);
+        dlg.setWindowTitle(tr("Programme R"));
+        dlg.setWindowModality(Qt::WindowModal);
+        dlg.setMinimumDuration(400);
+        bool stopped = false;
+        connect(p, &QProcess::finished, &dlg, &QProgressDialog::reset);
+        connect(&dlg, &QProgressDialog::canceled, &dlg, [&] { if (p->state() != QProcess::NotRunning) { stopped = true; p->kill(); } });
+        if (p->state() != QProcess::NotRunning) {
+            QEventLoop loop;
+            connect(p, &QProcess::finished, &loop, &QEventLoop::quit);
+            connect(&dlg, &QProgressDialog::canceled, &loop, &QEventLoop::quit);
+            if (p->state() != QProcess::NotRunning) loop.exec();
+        }
+        return stopped;
+    });
 
     settings_ = AppSettings::load();
     dateformat::setDecimals(settings_.decimals);
@@ -723,6 +762,7 @@ void MainWindow::openPreferences()
                                                      || n.remoteKey != settings_.remoteKey || n.remoteModel != settings_.remoteModel);
     settings_ = n;
     settings_.save();
+    applyROptions();
     dateformat::setDecimals(settings_.decimals);
     chat_->setShowThinking(settings_.showThinking);
     updateThinkButton();
@@ -911,6 +951,20 @@ void MainWindow::relaunchTurn(int turn)
     startGeneration();
 }
 
+// Programmes JavaScript exécutés pendant un tour (30/11/2026) : gardés avec le tour (historique) et dans l'export du prompt.
+static void addScriptRecords(QJsonArray& into, const RunOutcome& out, const QString& origin)
+{
+    for (const QJsonObject& r : out.requests) {
+        const QString m = r.value("method").toString();
+        if (m != QLatin1String("script") && m != QLatin1String("r")) continue;
+        QJsonObject o{ { "code", r.value("code").toString().trimmed() }, { "origine", origin },
+                       { "langage", m == QLatin1String("r") ? "R" : "JavaScript" },
+                       { "date", QDateTime::currentDateTime().toString(Qt::ISODate) } };
+        if (!out.error.isEmpty()) o["erreur"] = out.error;
+        into.append(o);
+    }
+}
+
 void MainWindow::exportPrompt(int turn)
 {
     if (turn < 0 || turn >= turns_.size() || turns_[turn].prompt.isEmpty()) return;
@@ -929,6 +983,7 @@ void MainWindow::exportPrompt(int turn)
     if (!t.skillsDropped.isEmpty()) full["fiches_ecartees"] = QJsonArray::fromStringList(t.skillsDropped);
     full["answer"] = t.answer;                           // réponse obtenue avec ce prompt
     if (!t.toolBlocks.isEmpty()) full["tool_calls"] = t.toolBlocks;
+    if (!t.scripts.isEmpty()) full["programmes"] = t.scripts;   // programmes JavaScript exécutés par SeldonH pendant ce tour
 
     const QString jsonFilter = tr("Prompt complet, JSON (*.json)"), mdFilter = tr("Prompt lisible, Markdown (*.md)");
     QString selected = jsonFilter;
@@ -970,6 +1025,18 @@ void MainWindow::exportPrompt(int turn)
         md += tr("\n# Messages\n") + messages(full.value("messages").toArray());
         for (const QJsonValue& v : std::as_const(suites)) md += tr("\n# Suite de la réponse (réponse coupée)\n") + messages(v.toObject().value("messages").toArray());
         md += tr("\n# Réponse obtenue\n\n````markdown\n%1\n````\n").arg(t.answer);
+        if (!t.scripts.isEmpty()) {
+            md += tr("\n# Programmes exécutés par SeldonH\n");
+            for (const QJsonValue& v : t.scripts) {
+                const QJsonObject o = v.toObject();
+                const bool isR = o.value("langage").toString() == QLatin1String("R");
+                md += tr("\n- Langage : %5 ; origine : %1 ; date : %2%3\n\n```%6\n%4\n```\n")
+                          .arg(o.value("origine").toString(), o.value("date").toString(),
+                               o.contains("erreur") ? tr(" ; erreur : %1").arg(o.value("erreur").toString()) : QString(),
+                               o.value("code").toString())
+                          .arg(isR ? QStringLiteral("R") : QStringLiteral("JavaScript"), isR ? QStringLiteral("r") : QStringLiteral("javascript"));
+            }
+        }
         data = md.toUtf8();
     } else {
         data = QJsonDocument(full).toJson(QJsonDocument::Indented);
@@ -1015,8 +1082,12 @@ void MainWindow::sendMessage()
         const QString q0 = input_->toPlainText().trimmed();
         if (calc_.isCalculation(q0)) {
             logUser(q0);
-            logNotice(calcHtml(calc_.evaluate(q0)));
+            const QVector<Calculator::Line> lines = calc_.evaluate(q0);
+            logNotice(calcHtml(lines));
+            for (const Calculator::Line& l : lines)              // graphiques de la calculatrice (hist, courbe, nuage, boxplot)
+                if (l.ok && !l.plot.isEmpty()) { logPlot(l.plot); showFiguresPanel(); }
             input_->clear();
+            saveCurrent();
             return;
         }
         // Calcul écrit en mots (« calcule la racine carrée de 36 ») : traduit en formule, montrée à l'utilisateur.
@@ -1058,30 +1129,55 @@ void MainWindow::sendMessage()
     // Tableau collé dans la question : lu par SeldonH (tableau courant) ; le reste du texte est la consigne. Un tableau non
     // compris n'est jamais lu comme des datations isolées (garde-fou de MethodRunner::requestsFromQuestion).
     QString q = qShown;
+    // Programme écrit (ou réexécuté) par l'utilisateur entre ```javascript et ``` : SeldonH l'exécute directement, sans modèle de
+    // langage, sur les données gardées (30/11/2026). Le reste de la question n'est pas lu comme un tableau.
+    const QVector<QJsonObject> userScripts = seldon::script::scriptsInQuestion(qShown);
     QString tableNotice;
     bool tableOnly = false;
+    // « Mets en forme ce tableau » (tableau collé, ou joint plus tôt) : fait par SeldonH, sans modèle de langage (27/11/2026).
+    bool layoutAsked = false;
+    seldon::script::Input layoutIn;
     {
         int ta = -1, tn = 0;
-        if (!qShown.isEmpty() && seldon::datatable::looksLikeTable(qShown, &ta, &tn) && !seldon::datatable::isChronoModelImport(qShown)) {
+        if (userScripts.isEmpty() && !qShown.isEmpty() && seldon::datatable::looksLikeTable(qShown, &ta, &tn)
+            && !seldon::datatable::isChronoModelImport(qShown)) {
             QString err;
             seldon::datatable::Table pasted = seldon::datatable::parseText(qShown.mid(ta, tn), QString(), &err);
+            QString rest = (qShown.left(ta) + QLatin1Char('\n') + qShown.mid(ta + tn)).trimmed();
+            while (rest.endsWith(QLatin1Char(':'))) { rest.chop(1); rest = rest.trimmed(); }
+            // Données des programmes : le tableau tel qu'il est collé (première ligne = en-têtes), datable ou non.
+            const seldon::script::Input in = seldon::script::inputFromGrid(seldon::datatable::splitText(qShown.mid(ta, tn)), tr("tableau collé"));
+            layoutAsked = seldon::script::asksLayout(rest) && rest.size() < 80;
+            if (layoutAsked) layoutIn = in;
             if (pasted.isValid() && pasted.datable() > 0) {
                 seldon::datatable::setCurrent(pasted);
-                tableNotice = seldon::datatable::summaryHtml(pasted);
-                q = (qShown.left(ta) + QLatin1Char('\n') + qShown.mid(ta + tn)).trimmed();
-                while (q.endsWith(QLatin1Char(':'))) { q.chop(1); q = q.trimmed(); }
+                seldon::script::clearInput();          // les programmes lisent le tableau de datations courant
+                if (!layoutAsked) tableNotice = seldon::datatable::summaryHtml(pasted);
+                q = rest;
                 tableOnly = q.isEmpty();
             } else {
-                tableNotice = tr("<p><i>⚠ Le tableau collé n'a pas été compris par SeldonH (%1) : aucun calcul n'est lancé à partir de lui. "
-                                 "Vérifiez la ligne d'en-tête (Nom, Méthode, Âge, Erreur, Année de mesure…).</i></p>").arg(err.toHtmlEscaped());
+                // Pas un tableau de datations (mesures, coordonnées…) : gardé pour les programmes et la mise en forme.
+                seldon::script::setInput(in);
+                if (!layoutAsked)
+                    tableNotice = tr("<p><i>Ce tableau n'est pas un tableau de datations (%1) : aucune datation n'en est tirée. SeldonH le "
+                                     "garde (%2 ligne(s), %3 colonne(s)) pour le mettre en forme, le convertir, le filtrer ou faire des "
+                                     "calculs.</i></p>").arg(err.toHtmlEscaped()).arg(in.rows.size()).arg(in.headers.size());
+                // Long tableau : le modèle n'en reçoit que le résumé (colonnes et premières lignes), avec la consigne.
+                if (tn > 4000) {
+                    q = rest.isEmpty() ? tr("(tableau collé, gardé par SeldonH)") : rest + tr("\n(tableau collé, gardé par SeldonH)");
+                }
             }
+        } else if (userScripts.isEmpty() && !qShown.isEmpty() && seldon::script::hasInput() && seldon::script::asksLayout(qShown)
+                   && qShown.size() < 80) {
+            layoutAsked = true;                        // tableau collé ou joint plus tôt dans la conversation
+            layoutIn = seldon::script::currentInput();
         }
     }
     // Sans modèle de langage, un simple calcul de datation reste possible (mode calculatrice) : fiche de SeldonH seule.
     // Un tableau joint ou collé est aussi lu sans modèle (fiche « tableau lu »).
     const bool tableHere = attachTable_ || (!tableNotice.isEmpty() && seldon::datatable::hasCurrent());
     const bool calcWithoutModel = !modelReady_ && attachOnlyData()
-                                  && (tableOnly || tableHere || !MethodRunner::requestsFromQuestion(q).isEmpty()
+                                  && (tableOnly || tableHere || layoutAsked || !userScripts.isEmpty() || !MethodRunner::requestsFromQuestion(q).isEmpty()
                                       || MethodRunner::asksCurveList(lexicon_.translate(q)))
                                   && !wantsCalcComment(q);
     if (!modelReady_ && !calcWithoutModel) {
@@ -1297,6 +1393,19 @@ void MainWindow::sendMessage()
                 "Ne propose pas de nouveau modèle ; n'écris ni bloc chronomodel ni bloc calcul.]\n").arg(levelNames.join(QStringLiteral(", "))));
         }
     }
+    if (!userScripts.isEmpty()) {                  // programme de l'utilisateur : prioritaire, sans confirmation (il l'a écrit)
+        const seldon::rscript::TrustUser trust;
+        dating = MethodRunner::run(userScripts, dateformat::fromId(settings_.dateFormat));
+    }
+    if (!dating.found && layoutAsked && layoutIn.isValid()) {
+        dating.found = true;
+        dating.count = 1;
+        dating.title = tr("Tableau mis en forme par SeldonH");
+        dating.noticeHtml = seldon::script::layoutHtml(layoutIn);
+        dating.promptBlock = QStringLiteral("[SeldonH a affiché le tableau « %1 » mis en forme (%2 ligne(s) ; colonnes : %3), avec un "
+                                            "export CSV : ne le recopie pas.]\n")
+                                 .arg(layoutIn.title).arg(layoutIn.rows.size()).arg(layoutIn.headers.join(QStringLiteral(", ")));
+    }
     if (!dating.found && !tableOnly) dating = MethodRunner::analyzeQuestion(qCalc, dateformat::fromId(settings_.dateFormat));
     // « Et à 50 % ? » : pas de datation dans la question, seulement un autre niveau de confiance -> la dernière datation
     // de la conversation est recalculée à ce niveau (le modèle ne doit pas déduire une HPD des quartiles).
@@ -1382,6 +1491,9 @@ void MainWindow::sendMessage()
         const int budget = remoteActive() ? 12000 : std::clamp(settings_.nCtx / 3, 2000, 8000);
         mu += seldon::datatable::digest(seldon::datatable::current(), budget) + "\n";
     }
+    // Autres données (tableau de mesures…) gardées pour les programmes : colonnes (noms dans « table ») et premières lignes.
+    if (seldon::script::hasOwnInput())
+        mu += seldon::script::digest(seldon::script::currentInput(), remoteActive() ? 4000 : 2000) + "\n";
     for (const Attachment& a : std::as_const(attachments_))
         if (!a.text.isEmpty()) mu += "[Fichier joint : " + a.name + "]\n" + a.text + "\n\n";
     // Tableau demandé : SeldonH l'affiche avec les valeurs exactes ; le modèle reçoit ces valeurs (dans un budget) et le
@@ -1420,6 +1532,7 @@ void MainWindow::sendMessage()
         if (!dating.plot.isEmpty()) logDatingPlot(dating.plot, turns_.size());     // le tour t est ajouté juste après
         for (const QJsonObject& p : std::as_const(dating.extraPlots)) logPlot(p);
         applyRunExtras(dating);
+        addScriptRecords(t.scripts, dating, QStringLiteral("utilisateur (programme écrit dans la question)"));
     }
     // Mode calculatrice : un calcul que SeldonH a fait seul, sans demande d'explication, est affiché sans réponse du modèle
     // (la fiche donne les valeurs exactes) ; « Demander un commentaire » reste possible.
@@ -1597,7 +1710,11 @@ QString MainWindow::calcHtml(const QVector<Calculator::Line>& lines) const
     for (const Calculator::Line& l : lines) {
         h += QStringLiteral("<tr><td><code>%1</code></td><td>").arg(l.expr.toHtmlEscaped());
         const QString shown = Calculator::formatValue(l.value, l.uncertainty);
-        if (l.ok) h += l.variable.isEmpty() ? QStringLiteral("= <b>%1</b>").arg(shown)
+        if (l.ok && l.isMatrix()) {                          // tableau : liste ou matrice
+            const QString kind = l.rows > 1 ? tr("matrice %1×%2").arg(l.rows).arg(l.cols) : tr("liste de %n valeur(s)", nullptr, l.cols);
+            h += (l.variable.isEmpty() ? QStringLiteral("= ") : QStringLiteral("→ <b>%1</b> = ").arg(l.variable.toHtmlEscaped()))
+                 + QStringLiteral("<small>%1</small>").arg(kind) + Calculator::matrixHtml(l.matrix, l.rows, l.cols);
+        } else if (l.ok) h += l.variable.isEmpty() ? QStringLiteral("= <b>%1</b>").arg(shown)
                                             : QStringLiteral("→ <b>%1</b> = %2").arg(l.variable.toHtmlEscaped(), shown);
         else h += QStringLiteral("⚠ %1").arg(l.error.toHtmlEscaped());
         if (l.ok && !l.details.isEmpty()) {
@@ -1995,6 +2112,7 @@ bool MainWindow::runRequestedCalculations()
     if (!out.plot.isEmpty()) logDatingPlot(out.plot, currentQuestionTurn());
     for (const QJsonObject& p : out.extraPlots) logPlot(p);
     applyRunExtras(out);
+    addScriptRecords(turns_[currentQuestionTurn()].scripts, out, QStringLiteral("modèle (bloc script)"));
 
     const bool comment = wantsCalcComment(turns_[currentQuestionTurn()].question);
     ++calcRounds_;
@@ -2554,6 +2672,14 @@ void MainWindow::onToolCalls(const QVector<ToolCall>& calls, const QString& /*te
                                          .arg(warnings.join(QStringLiteral(" ; ")).toHtmlEscaped()));
         }
         results.append({ c.id, c.name, o.content });
+        if ((o.request.value("method").toString() == QLatin1String("script") || o.request.value("method").toString() == QLatin1String("r"))
+            && !turns_.isEmpty()) {
+            QJsonObject rec{ { "code", o.request.value("code").toString().trimmed() }, { "origine", QStringLiteral("modèle (outil)") },
+                             { "langage", o.request.value("method").toString() == QLatin1String("r") ? "R" : "JavaScript" },
+                             { "date", QDateTime::currentDateTime().toString(Qt::ISODate) } };
+            if (!o.run.error.isEmpty()) rec["erreur"] = o.run.error;
+            turns_[currentQuestionTurn()].scripts.append(rec);
+        }
         if (o.executed) {
             logNotice(o.run.noticeHtml);
             applyRunExtras(o.run);
@@ -2642,6 +2768,7 @@ void MainWindow::resetConversation(bool clearFigures)
     seldon::traces::clear();             // traces MCMC jointes : propres à la conversation
     seldon::curves::clear();             // courbes de ChronoModel jointes : idem
     seldon::datatable::clear();          // tableau de datations : idem
+    seldon::script::clearInput();        // données des programmes : idem
     CurveStore::clearSession();          // courbes de référence jointes (plugin Gauss) : idem
     resetQuota();                        // nouvelle conversation : tout le contexte est libre
     calc_.reset();
@@ -2719,6 +2846,7 @@ void MainWindow::attachOne(const QString& f)
     // Tableau de datations (classeur, CSV) : lu par SeldonH, gardé comme tableau courant ; le modèle n'en reçoit que le résumé.
     auto useTable = [&](const seldon::datatable::Table& t) {
         seldon::datatable::setCurrent(t);
+        seldon::script::clearInput();                // les programmes lisent ce tableau de datations
         attachTable_ = true;
         dataRead = true;
         attachTableHtml_ = seldon::datatable::summaryHtml(t);
@@ -2780,6 +2908,9 @@ void MainWindow::attachOne(const QString& f)
             useTable(t);
         } else {
             text = asText.left(8000);
+            // Données des programmes (mise en forme, conversion, filtrage, calculs) : la feuille telle qu'elle est.
+            if (!seldon::datatable::isChronoModelImport(asText) && sh.rows.size() >= 2)
+                seldon::script::setInput(seldon::script::inputFromGrid(sh.rows, QStringLiteral("%1 — %2").arg(QFileInfo(f).fileName(), sh.name)));
             if (!seldon::datatable::isChronoModelImport(asText))
                 QMessageBox::information(this, tr("Classeur"), tr("La feuille « %1 » n'a pas été lue comme un tableau de datations (%2). "
                                                                   "Elle est jointe en texte pour l'assistant ; aucun calcul n'en est tiré.")
@@ -2871,6 +3002,8 @@ void MainWindow::attachOne(const QString& f)
         if (!seldon::traces::looksLike(plain) && !seldon::datatable::isChronoModelImport(plain)) {
             seldon::datatable::Table t = seldon::datatable::parseText(plain, QFileInfo(f).fileName());
             if (t.isValid() && t.datable() > 0) useTable(t);
+            else if (seldon::datatable::looksLikeTable(plain))      // autres données : gardées pour les programmes
+                seldon::script::setInput(seldon::script::inputFromGrid(seldon::datatable::splitText(plain), QFileInfo(f).fileName()));
         }
         if (seldon::traces::looksLike(plain)) {
             seldon::TraceSet ts;
@@ -2947,6 +3080,23 @@ void MainWindow::onLink(const QUrl& url)
     else if (action == "comment") requestComment(idx);
     else if (action == "edit") editLastQuestion();
     else if (action == "thinking") chat_->toggleThinking(idx);
+    else if (action == "code") chat_->toggleCode(idx);
+    else if (action == "copycode" || action == "reruncode") {
+        const QString code = chat_->codeOf(idx, QUrlQuery(url).queryItemValue(QStringLiteral("k")).toInt());
+        if (code.isEmpty()) return;
+        if (action == "copycode") {
+            QApplication::clipboard()->setText(code);
+            statusBar()->showMessage(tr("Programme copié dans le presse-papiers."), 4000);
+        } else {
+            // Réexécution : le programme est mis dans la question entre ```javascript et ``` ; modifié ou non, il est exécuté par
+            // SeldonH à l'envoi, sans modèle de langage, sur les données gardées.
+            input_->setPlainText(seldon::script::scriptQuestion(
+                code, chat_->codeLanguageOf(idx, QUrlQuery(url).queryItemValue(QStringLiteral("k")).toInt())));
+            input_->moveCursor(QTextCursor::End);
+            input_->setFocus();
+            statusBar()->showMessage(tr("Programme placé dans la question : modifiez-le si besoin, puis envoyez."), 6000);
+        }
+    }
     else if (action == "prompt") exportPrompt(idx);
     else if (action == "figure") showFigure(idx);
     else if (action == "densityfile") saveDensityFile(url);
@@ -3005,6 +3155,14 @@ bool MainWindow::saveChrSpec(const QJsonObject& spec)
     showChrScenes(r.chr, lastChrTitle_, false);
     logNotice(html);
     return true;
+}
+
+void MainWindow::applyROptions()
+{
+    seldon::rscript::Options o;
+    o.rscript = seldon::rscript::locate(settings_.rscriptPath);
+    o.timeoutSec = settings_.rTimeout;
+    seldon::rscript::setOptions(o);
 }
 
 void MainWindow::applyRunExtras(const RunOutcome& out)
@@ -3276,6 +3434,7 @@ void MainWindow::saveCurrent()
         StoredTurn s;
         s.question = t.question; s.modelUser = t.modelUser; s.answer = t.answer; s.toolBlocks = t.toolBlocks; s.prompt = t.prompt;
         s.skillIds = t.skillIds; s.followUp = t.followUp; s.synthetic = t.synthetic; s.calcOnly = t.calcOnly; s.suites = t.suites;
+        s.scripts = t.scripts;
         c.turns.append(s);
     }
     c.display = display_;
@@ -3333,6 +3492,7 @@ void MainWindow::openConversation(const QString& id)
         Turn t;
         t.question = s.question; t.modelUser = s.modelUser; t.answer = s.answer; t.toolBlocks = s.toolBlocks; t.prompt = s.prompt;
         t.skillIds = s.skillIds; t.followUp = s.followUp; t.synthetic = s.synthetic; t.calcOnly = s.calcOnly; t.suites = s.suites;
+        t.scripts = s.scripts;
         turns_.append(t);
     }
     for (const DisplayItem& d : std::as_const(c.display)) {

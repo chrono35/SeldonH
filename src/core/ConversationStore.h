@@ -37,6 +37,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 #include <QDateTime>
 #include <QHash>
 #include <QJsonObject>
+#include <QJsonArray>
 #include <QString>
 #include <QStringList>
 #include <QVector>
@@ -53,6 +54,7 @@ struct StoredTurn {
     bool        synthetic = false;  // tour créé par l'application (résultat d'un calcul), pas par une question de l'utilisateur
     bool        calcOnly = false;   // résultat de SeldonH affiché seul, sans réponse du modèle (mode calculatrice)
     QStringList suites;             // suites proposées sous la réponse (affichage seulement, jamais envoyées au modèle)
+    QJsonArray  scripts;            // programmes JavaScript exécutés pendant le tour (code, origine, date, erreur)
     // Prompt envoyé au modèle pour ce tour (moteur, paramètres, messages ; les messages des tours sont des renvois
     // {"role","turn"} pour ne pas recopier la conversation) : export pour la reproductibilité. Vide si inconnu.
     QJsonObject prompt;

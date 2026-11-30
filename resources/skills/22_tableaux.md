@@ -4,6 +4,7 @@ description: Agir sur un tableau joint ou collé (.xlsx, .ods, .csv) que SeldonH
 keywords: cellules fusionnees, fusion, fusionner, merged cells, tableau, table, feuille, classeur, excel, xlsx, ods, csv, lignes, colonne, colonnes, extrais, extraire, extraction, filtre, filtrer, selectionne, selection, garde, seulement les, uniquement les, toutes les dates, chaque ligne, regroupe, par US, spreadsheet, sheet, rows, column, extract, filter, select
 priority: 8
 ---
+**Seulement si un bloc « [Tableau courant « … »] » figure dans la conversation** : sinon SeldonH n'a lu aucun tableau de datations, ne dis pas le contraire et n'invente pas de résumé ; un tableau d'autres données (mesures, coordonnées…) se traite par un programme (fiche « Programmes sur des données »).
 **SeldonH a lu le tableau et le garde.** Son résumé est dans la conversation : bloc « [Tableau courant « … »] » avec les colonnes (rôle reconnu : nom, méthode, âge, erreur…), les valeurs des autres colonnes (US, site, matériau…) et les lignes numérotées **#1, #2…**. Les valeurs sont prises dans le tableau par SeldonH : **n'écris jamais toi-même les âges, les erreurs ou les lignes**, même pour une seule date. Ne recopie pas le tableau dans ta réponse : SeldonH affiche ce qu'il calcule.
 
 **Demander une action :** outil `tableau` (modèle distant) ou bloc :

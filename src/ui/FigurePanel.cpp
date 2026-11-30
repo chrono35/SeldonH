@@ -36,6 +36,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
 #include <QFontMetrics>
 #include <QHash>
 #include <QSvgGenerator>
+#include <QSvgRenderer>
+#include <QJsonObject>
 
 #include "ChrScene.h"
 #include <QHBoxLayout>
@@ -51,6 +53,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <memory>
 #include <vector>
 
 #include "../methods/common/Density.h"
@@ -108,18 +111,61 @@ bool CurveSpec::fromJson(const QJsonObject& o, CurveSpec& out, QString* err)
         if (cs.x.isEmpty() && !cs.y.isEmpty()) {            // sans x : indices
             for (int i = 0; i < cs.y.size(); ++i) cs.x.append(i);
         }
+        cs.bars = s.value("bars").toBool(false);
+        cs.barWidth = s.value("barwidth").toDouble(0.0);
+        cs.markers = s.value("markers").toBool(false);
+        // Barres d'erreur : liste (une par point) ou nombre (le même pour tous).
+        auto errVec = [&](const char* key) {
+            QVector<double> e;
+            const QJsonValue v = s.value(QLatin1String(key));
+            if (v.isArray()) e = toVec(v);
+            else if (v.isDouble()) e = QVector<double>(cs.y.size(), v.toDouble());
+            if (e.size() != cs.y.size()) e.clear();
+            for (double& d : e) d = std::isnan(d) ? 0.0 : std::abs(d);
+            return e;
+        };
+        cs.xerr = errVec("xerr");
+        cs.yerr = errVec("yerr");
+        if (cs.bars && !(cs.barWidth > 0)) {                // largeur par défaut : écart minimal entre deux x
+            double w = 1e300;
+            for (int i = 1; i < cs.x.size(); ++i) if (std::abs(cs.x[i] - cs.x[i - 1]) > 0) w = std::min(w, std::abs(cs.x[i] - cs.x[i - 1]));
+            cs.barWidth = w < 1e300 ? w : 1.0;
+        }
         if (!cs.x2.isEmpty() && cs.x2.size() != cs.y2.size()) cs.x2.clear();
         if (!cs.y2.isEmpty() && cs.y2.size() != cs.y.size()) {
             if (err) *err = QObject::tr("Série « %1 » : y2 doit avoir la même longueur que y.").arg(cs.name);
             return false;
         }
-        if (cs.x.size() != cs.y.size() || cs.y.size() < 2) {
+        // Un seul point suffit pour des barres, des points ou des marqueurs ; deux pour une courbe.
+        const int minPts = (cs.bars || cs.points || cs.markers) ? 1 : 2;
+        if (cs.x.size() != cs.y.size() || cs.y.size() < minPts) {
             if (err) *err = QObject::tr("Série « %1 » : x et y doivent avoir la même longueur (≥ 2).").arg(cs.name);
             return false;
         }
         out.series.append(cs);
     }
-    if (out.series.isEmpty()) {
+    for (const QJsonValue& bv : o.value("boxes").toArray()) {
+        const QJsonObject b = bv.toObject();
+        BoxStat bs;
+        bs.name = b.value("name").toString();
+        bs.q1 = b.value("q1").toDouble(std::nan(""));
+        bs.median = b.value("median").toDouble(std::nan(""));
+        bs.q3 = b.value("q3").toDouble(std::nan(""));
+        bs.low = b.value("low").toDouble(bs.q1);
+        bs.high = b.value("high").toDouble(bs.q3);
+        bs.outliers = toVec(b.value("outliers"));
+        if (std::isnan(bs.q1) || std::isnan(bs.median) || std::isnan(bs.q3)) {
+            if (err) *err = QObject::tr("Boîte « %1 » : q1, median et q3 sont nécessaires.").arg(bs.name);
+            return false;
+        }
+        out.boxes.append(bs);
+    }
+    if (!out.boxes.isEmpty()) {                             // échelle ajustée aux données, axe vertical toujours affiché
+        out.yFromZero = o.value("yzero").toBool(false);
+        out.showYAxis = true;
+        out.rows = false;
+    }
+    if (out.series.isEmpty() && out.boxes.isEmpty()) {
         if (err) *err = QObject::tr("Aucune série à tracer.");
         return false;
     }
@@ -268,15 +314,34 @@ void CurveWidget::paintTo(QPainter& p, const QRect& r) const
     for (const CurveSeries& s : spec_.series)
         for (int i = 0; i < s.x.size(); ++i) {
             if (std::isnan(s.x[i]) || std::isnan(s.y[i])) continue;
-            xmin = std::min(xmin, s.x[i]); xmax = std::max(xmax, s.x[i]);
-            ymin = std::min(ymin, s.y[i]); ymax = std::max(ymax, s.y[i]);
+            const double ex = i < s.xerr.size() ? s.xerr[i] : 0.0, ey = i < s.yerr.size() ? s.yerr[i] : 0.0;
+            const double hw = s.bars ? s.barWidth / 2 : 0.0;
+            xmin = std::min(xmin, s.x[i] - ex - hw); xmax = std::max(xmax, s.x[i] + ex + hw);
+            ymin = std::min(ymin, s.y[i] - ey); ymax = std::max(ymax, s.y[i] + ey);
+            if (s.bars) ymin = std::min(ymin, 0.0);
             if (i < s.y2.size() && !std::isnan(s.y2[i])) { ymin = std::min(ymin, s.y2[i]); ymax = std::max(ymax, s.y2[i]); }
             if (i < s.x2.size() && !std::isnan(s.x2[i])) { xmin = std::min(xmin, s.x2[i]); xmax = std::max(xmax, s.x2[i]); }
         }
-    if (!(xmax > xmin)) { xmax = xmin + 1; }
-    if (!(ymax > ymin)) { ymax = ymin + 1; }
+    const bool boxed = !spec_.boxes.isEmpty();
+    if (boxed) {                                        // boîtes en 1, 2, … n sur un axe à catégories
+        xmin = 0.5;
+        xmax = spec_.boxes.size() + 0.5;
+        for (const BoxStat& b : spec_.boxes) {
+            ymin = std::min({ ymin, b.low, b.q1 });
+            ymax = std::max({ ymax, b.high, b.q3 });
+            for (double o : b.outliers) if (!std::isnan(o)) { ymin = std::min(ymin, o); ymax = std::max(ymax, o); }
+        }
+    }
+    if (!(xmax > xmin)) { xmin -= 0.5; xmax = xmin + 1; }
+    if (!(ymax > ymin)) { ymin -= 0.5; ymax = ymin + 1; }
     if (!spec_.yFromZero) ymin -= 0.05 * (ymax - ymin);
     ymax += 0.05 * (ymax - ymin);
+    // Points ou barres : un peu de marge sur les côtés, pour ne pas couper les marqueurs au bord du cadre.
+    if (!boxed) {
+        bool discrete = false;
+        for (const CurveSeries& s : spec_.series) discrete = discrete || s.points || s.markers || !s.xerr.isEmpty();
+        if (discrete) { const double m = 0.04 * (xmax - xmin); xmin -= m; xmax += m; }
+    }
 
     const bool stacked = spec_.stacked();
     const bool showY = spec_.showYAxis && !stacked;            // en lignes : une échelle par ligne, pas d'axe commun
@@ -329,6 +394,12 @@ void CurveWidget::paintTo(QPainter& p, const QRect& r) const
     // Grille et graduations
     const double sx = niceStep(xmax - xmin, std::max(2, pr.width() / 80));
     const double sy = niceStep(ymax - ymin, std::max(2, pr.height() / 50));
+    if (boxed) {                                        // axe à catégories : nom de chaque boîte
+        const double slot = double(pr.width()) / spec_.boxes.size();
+        for (int k = 0; k < spec_.boxes.size(); ++k)
+            p.drawText(QRectF(X(k + 1) - slot / 2, pr.bottom() + 4, slot, 16), Qt::AlignCenter,
+                       p.fontMetrics().elidedText(spec_.boxes[k].name, Qt::ElideRight, int(slot) - 4));
+    } else
     for (double x = std::ceil(xmin / sx) * sx; x <= xmax + 1e-9; x += sx) {
         p.setPen(grid); p.drawLine(QPointF(X(x), pr.top()), QPointF(X(x), pr.bottom()));
         p.setPen(fg);
@@ -377,6 +448,64 @@ void CurveWidget::paintTo(QPainter& p, const QRect& r) const
                 p.setBrush(Qt::NoBrush);
                 p.drawPath(band);
             }
+            return;
+        }
+        // Barres d'erreur (± xerr, ± yerr), avec un petit trait à chaque bout ; dessinées sous les points.
+        auto errorBars = [&]() {
+            if (s.xerr.isEmpty() && s.yerr.isEmpty()) return;
+            QColor ec = c;
+            ec.setAlphaF(0.8);
+            p.setPen(QPen(ec, 1.0));
+            const double cap = 3.0;
+            for (int i = 0; i < s.x.size(); ++i) {
+                if (std::isnan(s.x[i]) || std::isnan(s.y[i])) continue;
+                const double px = X(s.x[i]), py = Yf(s.y[i]);
+                if (i < s.yerr.size() && s.yerr[i] > 0) {
+                    const double y1 = Yf(s.y[i] - s.yerr[i]), y2 = Yf(s.y[i] + s.yerr[i]);
+                    p.drawLine(QPointF(px, y1), QPointF(px, y2));
+                    p.drawLine(QPointF(px - cap, y1), QPointF(px + cap, y1));
+                    p.drawLine(QPointF(px - cap, y2), QPointF(px + cap, y2));
+                }
+                if (i < s.xerr.size() && s.xerr[i] > 0) {
+                    const double x1 = X(s.x[i] - s.xerr[i]), x2 = X(s.x[i] + s.xerr[i]);
+                    p.drawLine(QPointF(x1, py), QPointF(x2, py));
+                    p.drawLine(QPointF(x1, py - cap), QPointF(x1, py + cap));
+                    p.drawLine(QPointF(x2, py - cap), QPointF(x2, py + cap));
+                }
+            }
+        };
+        if (s.bars) {                                      // histogramme : barres de 0 à y, bord plus foncé
+            QColor fc = c;
+            fc.setAlphaF(0.55);
+            p.setPen(QPen(c.darker(130), 0.8));
+            p.setBrush(fc);
+            for (int i = 0; i < s.x.size(); ++i) {
+                if (std::isnan(s.x[i]) || std::isnan(s.y[i]) || s.y[i] == 0.0) continue;     // classe vide : rien
+                const double x1 = X(s.x[i] - s.barWidth / 2), x2 = X(s.x[i] + s.barWidth / 2);
+                p.drawRect(QRectF(QPointF(std::min(x1, x2), std::min(Yf(0), Yf(s.y[i]))),
+                                  QPointF(std::max(x1, x2), std::max(Yf(0), Yf(s.y[i])))));
+            }
+            p.setBrush(Qt::NoBrush);
+            errorBars();
+            return;
+        }
+        if (s.points || s.markers) errorBars();
+        if (s.markers) {                                   // courbe de mesures : trait fin puis points pleins
+            QPainterPath line;
+            bool started = false;
+            for (int i = 0; i < s.x.size(); ++i) {
+                if (std::isnan(s.x[i]) || std::isnan(s.y[i])) { started = false; continue; }
+                const QPointF pt(X(s.x[i]), Yf(s.y[i]));
+                if (!started) { line.moveTo(pt); started = true; } else line.lineTo(pt);
+            }
+            p.setPen(QPen(c, std::min(s.width, 1.4), s.dash ? Qt::DashLine : Qt::SolidLine));
+            p.setBrush(Qt::NoBrush);
+            p.drawPath(line);
+            p.setPen(QPen(c.darker(120), 0.8));
+            p.setBrush(c);
+            for (int i = 0; i < s.x.size(); ++i)
+                if (!std::isnan(s.x[i]) && !std::isnan(s.y[i])) p.drawEllipse(QPointF(X(s.x[i]), Yf(s.y[i])), 3.0, 3.0);
+            p.setBrush(Qt::NoBrush);
             return;
         }
         if (s.points) {                                    // nuage de points : petits disques semi-transparents
@@ -461,6 +590,31 @@ void CurveWidget::paintTo(QPainter& p, const QRect& r) const
     p.setClipRect(pr.adjusted(-1, -1, 1, 1));
     int ci = 0;
     for (const CurveSeries& s : spec_.series) drawSeries(s, ci++, Y);
+    if (boxed) {                                        // boîtes à moustaches
+        const double slot = double(pr.width()) / spec_.boxes.size();
+        const double hw = std::min(40.0, slot * 0.3);
+        for (int k = 0; k < spec_.boxes.size(); ++k) {
+            const BoxStat& b = spec_.boxes[k];
+            CurveSeries dummy;
+            QColor c, bc;
+            seriesColors(dummy, k, c, bc, false);
+            const double cx = X(k + 1);
+            QColor fc = c;
+            fc.setAlphaF(0.35);
+            p.setPen(QPen(c.darker(120), 1.2));
+            p.drawLine(QPointF(cx, Y(b.low)), QPointF(cx, Y(b.q1)));       // moustaches
+            p.drawLine(QPointF(cx, Y(b.q3)), QPointF(cx, Y(b.high)));
+            p.drawLine(QPointF(cx - hw / 2, Y(b.low)), QPointF(cx + hw / 2, Y(b.low)));
+            p.drawLine(QPointF(cx - hw / 2, Y(b.high)), QPointF(cx + hw / 2, Y(b.high)));
+            p.setBrush(fc);
+            p.drawRect(QRectF(QPointF(cx - hw, Y(b.q3)), QPointF(cx + hw, Y(b.q1))));
+            p.setBrush(Qt::NoBrush);
+            p.setPen(QPen(c.darker(150), 2.2));
+            p.drawLine(QPointF(cx - hw, Y(b.median)), QPointF(cx + hw, Y(b.median)));
+            p.setPen(QPen(c.darker(120), 1.0));
+            for (double o : b.outliers) if (!std::isnan(o)) p.drawEllipse(QPointF(cx, Y(o)), 3.0, 3.0);
+        }
+    }
     p.setClipping(false);
 
     // Légende : sous le titre, centrée ligne par ligne
@@ -476,12 +630,13 @@ void CurveWidget::paintTo(QPainter& p, const QRect& r) const
             seriesColors(s, it.series, c, bc);
             const int xr = r.left() + (r.width() - rowWidth.value(it.box.y())) / 2 + it.box.x();
             const int yc = y0 + it.box.y() + it.box.height() / 2;
-            if (s.points) {
+            if (s.points || s.markers) {
+                if (s.markers) { p.setPen(QPen(c, 1.2)); p.drawLine(xr, yc, xr + 18, yc); }
                 p.setPen(Qt::NoPen);
                 p.setBrush(c);
                 p.drawEllipse(QPointF(xr + 9, yc), 2.5, 2.5);
                 p.setBrush(Qt::NoBrush);
-            } else if (!s.y2.isEmpty()) {
+            } else if (!s.y2.isEmpty() || s.bars) {
                 QColor fc = c;
                 fc.setAlphaF(std::max(0.35, s.alpha));
                 p.fillRect(QRectF(xr, yc - 4, 18, 8), fc);
@@ -533,12 +688,85 @@ FigurePanel::FigurePanel(QWidget* parent) : QWidget(parent)
     updatePlaceholder();
 }
 
+// ---------------------------------------------------------------- figure externe (image SVG ou PNG)
+
+ImageFigure::ImageFigure(const QByteArray& data, bool svg, QWidget* parent) : QWidget(parent), data_(data), svg_(svg)
+{
+    if (!svg_) raster_.loadFromData(data_);
+    setMinimumSize(200, 150);
+}
+
+bool ImageFigure::isValid() const
+{
+    if (svg_) return QSvgRenderer(data_).isValid();
+    return !raster_.isNull();
+}
+
+QSize ImageFigure::naturalSize() const
+{
+    if (svg_) {
+        const QSize s = QSvgRenderer(data_).defaultSize();
+        return s.isValid() ? s : QSize(800, 600);
+    }
+    return raster_.size();
+}
+
+void ImageFigure::paintTo(QPainter& p, const QRect& r) const
+{
+    p.fillRect(r, Qt::white);
+    const QSize nat = naturalSize();
+    if (nat.isEmpty()) return;
+    const QSize fit = nat.scaled(r.size(), Qt::KeepAspectRatio);
+    const QRect target(r.x() + (r.width() - fit.width()) / 2, r.y() + (r.height() - fit.height()) / 2, fit.width(), fit.height());
+    if (svg_) {
+        QSvgRenderer ren(data_);
+        ren.render(&p, QRectF(target));
+    } else {
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        p.drawImage(target, raster_);
+    }
+}
+
+void ImageFigure::paintEvent(QPaintEvent*)
+{
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    paintTo(p, rect());
+}
+
+QImage ImageFigure::render(const QSize& size) const
+{
+    QImage img(size, QImage::Format_ARGB32_Premultiplied);
+    img.fill(Qt::white);
+    QPainter p(&img);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    paintTo(p, QRect(QPoint(0, 0), size));
+    return img;
+}
+
+ImageFigure* ImageFigure::fromJson(const QJsonObject& o)
+{
+    const QJsonObject im = o.value(QStringLiteral("image")).toObject();
+    const QByteArray data = QByteArray::fromBase64(im.value(QStringLiteral("data")).toString().toLatin1());
+    if (data.isEmpty()) return nullptr;
+    auto* f = new ImageFigure(data, im.value(QStringLiteral("format")).toString().compare(QLatin1String("svg"), Qt::CaseInsensitive) == 0);
+    if (!f->isValid()) { delete f; return nullptr; }
+    return f;
+}
+
+QJsonObject ImageFigure::toJson(const QByteArray& data, bool svg, const QString& title)
+{
+    return QJsonObject{ { "title", title },
+                        { "image", QJsonObject{ { "format", svg ? "svg" : "png" }, { "data", QString::fromLatin1(data.toBase64()) } } } };
+}
+
 int FigurePanel::count() const { return tabs_->count(); }
 
 void FigurePanel::clearCurves()
 {
     for (int i = tabs_->count() - 1; i >= 0; --i) {
-        if (!qobject_cast<CurveWidget*>(tabs_->widget(i)) && !qobject_cast<ChrSceneWidget*>(tabs_->widget(i))) continue;
+        if (!qobject_cast<CurveWidget*>(tabs_->widget(i)) && !qobject_cast<ChrSceneWidget*>(tabs_->widget(i))
+            && !qobject_cast<ImageFigure*>(tabs_->widget(i))) continue;
         QWidget* w = tabs_->widget(i);
         tabs_->removeTab(i);
         delete w;
@@ -586,6 +814,15 @@ bool FigurePanel::replaceCurvesJson(QWidget* page, const QJsonObject& o, QString
 
 QImage FigurePanel::thumbnailJson(const QJsonObject& o, int width, qreal dpr)
 {
+    if (ImageFigure::isImageJson(o)) {          // figure d'un programme externe : réduite en gardant ses proportions
+        std::unique_ptr<ImageFigure> f(ImageFigure::fromJson(o));
+        if (!f) return {};
+        const QSize nat = f->naturalSize();
+        const int h = nat.width() > 0 ? int(std::lround(width * double(nat.height()) / nat.width())) : int(width * 0.7);
+        QImage img = f->render(QSize(int(std::lround(width * dpr)), int(std::lround(std::min(h, width) * dpr))));
+        img.setDevicePixelRatio(dpr);
+        return img;
+    }
     CurveSpec spec;
     if (!CurveSpec::fromJson(o, spec)) return {};
     const CurveWidget w(spec);                  // jamais affiché : sert seulement à dessiner
@@ -595,6 +832,16 @@ QImage FigurePanel::thumbnailJson(const QJsonObject& o, int width, qreal dpr)
 
 bool FigurePanel::addCurvesJson(const QJsonObject& o, QString* err)
 {
+    if (ImageFigure::isImageJson(o)) {
+        ImageFigure* f = ImageFigure::fromJson(o);
+        if (!f) { if (err) *err = tr("image illisible"); return false; }
+        lastCurves_ = f;
+        const QString title = o.value(QStringLiteral("title")).toString();
+        const int i = tabs_->addTab(f, title.isEmpty() ? tr("Figure") : title);
+        tabs_->setCurrentIndex(i);
+        updatePlaceholder();
+        return true;
+    }
     CurveSpec spec;
     if (!CurveSpec::fromJson(o, spec, err)) return false;
     addCurves(spec);
@@ -604,7 +851,7 @@ bool FigurePanel::addCurvesJson(const QJsonObject& o, QString* err)
 void FigurePanel::saveCurrent()
 {
     QWidget* w = tabs_->currentWidget();
-    if (!qobject_cast<CurveWidget*>(w) && !qobject_cast<ChrSceneWidget*>(w)) return;     // ex. onglet d'aide : rien à enregistrer
+    if (!qobject_cast<CurveWidget*>(w) && !qobject_cast<ChrSceneWidget*>(w) && !qobject_cast<ImageFigure*>(w)) return;   // ex. onglet d'aide
     const QString pngFilter = tr("Image PNG (*.png)"), svgFilter = tr("Image vectorielle SVG (*.svg)");
     QString selected = pngFilter;
     QString path = QFileDialog::getSaveFileName(this, tr("Enregistrer la figure"), tabs_->tabText(tabs_->currentIndex()) + ".png",
@@ -634,6 +881,30 @@ bool FigurePanel::saveCurrentTo(const QString& path, QString* err) const
             const QImage img = sc->render(sz * 2);                  // PNG net : deux pixels par point de scène
             ok = !img.isNull() && img.save(path, "PNG");
         }
+        if (!ok && err) *err = tr("Impossible d'écrire %1.").arg(path);
+        return ok;
+    }
+    if (auto* im = qobject_cast<ImageFigure*>(w)) {                 // figure externe (R) : format d'origine gardé si possible
+        const bool toSvg = QFileInfo(path).suffix().compare("svg", Qt::CaseInsensitive) == 0;
+        QByteArray out;
+        if (toSvg == im->isSvg()) out = im->data();
+        else if (!toSvg) {                                         // SVG -> PNG : dessiné en double résolution
+            QBuffer b(&out);
+            b.open(QIODevice::WriteOnly);
+            im->render(im->naturalSize() * 2).save(&b, "PNG");
+        } else {                                                   // PNG -> SVG : image matricielle dans un SVG
+            QBuffer b(&out);
+            QSvgGenerator gen;
+            gen.setOutputDevice(&b);
+            gen.setSize(im->naturalSize());
+            gen.setViewBox(QRect(QPoint(0, 0), im->naturalSize()));
+            gen.setTitle(title);
+            QPainter p(&gen);
+            p.drawImage(QPoint(0, 0), im->render(im->naturalSize()));
+            p.end();
+        }
+        QFile f(path);
+        const bool ok = !out.isEmpty() && f.open(QIODevice::WriteOnly) && f.write(out) == out.size();
         if (!ok && err) *err = tr("Impossible d'écrire %1.").arg(path);
         return ok;
     }

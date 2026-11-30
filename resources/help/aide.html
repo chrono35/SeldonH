@@ -61,6 +61,8 @@
   <li><a href="#combinaison">4 ter. Combinaison de datations (« Combine »)</a></li>
   <li><a href="#inverse">4 quater. Calibration inverse</a></li>
   <li><a href="#ordre">4 quinquies. Relations entre deux dates : ordre, durée, date entre, appartenance</a></li>
+  <li><a href="#tableaux">4 sexies. Tableaux de datations</a></li>
+  <li><a href="#programmes">4 septies. Autres tableaux : mettre en forme, convertir, filtrer, calculer</a></li>
   <li><a href="#modele">5. Créer un modèle ChronoModel</a></li>
   <li><a href="#interpreter">6. Contrôler la convergence</a></li>
   <li><a href="#traces">6 bis. Durées et dates à partir des traces MCMC</a></li>
@@ -288,6 +290,39 @@
 
 <table><tr><td class="note">Attention : <code>BPtoAD</code> convertit un <b>âge calendaire</b> BP ; il ne calibre pas un âge radiocarbone. Pour un 14C, écrivez la datation (« C14 de 2500 +- 30 BP ») : SeldonH la calibre.</td></tr></table>
 
+<h3 id="calc-tableaux">Tableaux et matrices</h3>
+<p>Une <b>liste</b> s'écrit entre crochets : <code>[1; 2; 3]</code> (ou <code>[1, 2, 3]</code>) ; une <b>matrice</b> avec des espaces entre les éléments et un <code>;</code> entre les lignes : <code>[1 2; 3 4]</code> (ou <code>[[1; 2]; [3; 4]]</code>, une liste par ligne). Comme pour les arguments, s'il y a un <code>;</code>, la virgule est décimale : <code>[1,5; 2,5]</code>. Dans une matrice, <code>[0 -1; 1 0]</code> contient −1 (signe collé au nombre), alors que <code>[0 - 1]</code> est une soustraction. On les garde dans des variables : <code>A = [4 1 2; 1 3 0; 2 0 5]</code>.</p>
+<table>
+  <tr><th>Écriture</th><th>Résultat</th></tr>
+  <tr><td><code>A + B</code>, <code>A - B</code>, <code>somme_matrices(A; B)</code></td><td>Somme (même taille), élément par élément.</td></tr>
+  <tr><td><code>A * B</code>, <code>produit_matrices(A; B)</code></td><td>Produit matriciel ; <code>2 * A</code>, <code>A / 2</code> : chaque élément. Une liste est prise en colonne si le produit l'exige (<code>A * [1; 2; 3]</code>).</td></tr>
+  <tr><td><code>A^2</code>, <code>A^-1</code>, <code>inv(A)</code></td><td>Puissance entière, inverse.</td></tr>
+  <tr><td><code>transpose(A)</code>, <code>det(A)</code>, <code>trace(A)</code>, <code>identite(n)</code>, <code>zeros(l; c)</code>, <code>diag(…)</code></td><td>Transposée, déterminant, trace, matrice identité, matrice nulle, diagonale.</td></tr>
+  <tr><td><code>valeurs_propres(A)</code></td><td>Valeurs propres, de la plus grande à la plus petite. Matrice symétrique (tenseur d'orientation, d'anisotropie…) : méthode de Jacobi, valeurs réelles. Sinon : réduction de Hessenberg et algorithme QR ; des valeurs complexes sont signalées (a ± b i).</td></tr>
+  <tr><td><code>vecteurs_propres(A)</code></td><td>Un vecteur propre par colonne (norme 1), dans le même ordre.</td></tr>
+  <tr><td><code>seq(début; fin; pas)</code>, <code>elt(A; i; j)</code>, <code>ligne(A; i)</code>, <code>colonne(A; j)</code>, <code>longueur(v)</code>, <code>taille(A)</code></td><td>Suite de valeurs ; élément, ligne, colonne (indices à partir de 1) ; nombre d'éléments ; lignes et colonnes.</td></tr>
+</table>
+<p><code>moyenne</code>, <code>somme</code>, <code>mediane</code>, <code>min</code>, <code>max</code>… prennent tous les éléments d'une liste ; <code>sqrt</code>, <code>ln</code>, <code>ADtoBP</code>… s'appliquent à chaque élément (<code>ADtoBP([-499; 0; 1200])</code>).</p>
+<ul>
+  <li><a class="ex">A = [4 1 2; 1 3 0; 2 0 5]; valeurs_propres(A); vecteurs_propres(A)</a></li>
+  <li><a class="ex">D = [1 2 3; 4 5 6; 7 8 10]; det(D); inv(D); D * inv(D)</a></li>
+</ul>
+
+<h3 id="calc-graphiques">Graphiques</h3>
+<p>Ces fonctions ouvrent le graphique dans le panneau de droite (vignette dans la conversation, export PNG ou SVG). Le nom des variables sert de titre aux axes.</p>
+<table>
+  <tr><th>Écriture</th><th>Graphique</th></tr>
+  <tr><td><code>hist(x)</code>, <code>hist(x; classes)</code>, <code>hist(x; classes; min; max)</code></td><td><b>Histogramme</b>. Sans nombre de classes (ou 0) : règle de Freedman–Diaconis (largeur 2 × écart interquartile / n<sup>1/3</sup>), ou de Sturges si l'écart interquartile est nul. Résultat : les effectifs par classe.</td></tr>
+  <tr><td><code>courbe(x; y)</code>, <code>courbe(x; y; ey)</code>, <code>courbe(x; y; ex; ey)</code></td><td><b>Courbe X/Y</b> (trait et points), avec ou sans barres d'erreur sur Y, sur X et Y. Une erreur est un nombre (la même pour tous) ou une liste ; 0 pour aucune (<code>courbe(x; y; ex; 0)</code> : erreur sur X seulement).</td></tr>
+  <tr><td><code>nuage(…)</code></td><td>Mêmes arguments, <b>points seuls</b> sans trait.</td></tr>
+  <tr><td><code>boxplot(a)</code>, <code>boxplot(a; b; …)</code></td><td><b>Boîte à moustaches</b> par liste : quartiles (de type 7, comme R et numpy), médiane, moustaches jusqu'aux valeurs à moins de 1,5 × l'écart interquartile, valeurs isolées au-delà. Résultat : les médianes.</td></tr>
+</table>
+<ul>
+  <li><a class="ex">x = [52,1; 55,3; 54,8; 57,2; 53,9; 56,1; 58,4; 54,2; 55,7; 49,5]; hist(x)</a></li>
+  <li><a class="ex">age = [100; 200; 300; 400]; prof = [1,5; 2; 3,2; 3,6]; courbe(age; prof; [10; 20; 15; 30]; 0,2)</a></li>
+  <li><a class="ex">a = [2; 4; 4; 5; 6; 7; 15]; b = [3; 3; 4; 6; 8; 9; 9]; boxplot(a; b)</a></li>
+</ul>
+
 <h2 id="resultats">4. Lire un résultat (HPD)</h2>
 <p>Une densité calibrée n'est <b>pas gaussienne</b> : elle est souvent multimodale (plateaux de la courbe). On ne la résume donc <b>jamais</b> par « ± 1σ » ou « ± 2σ ». SeldonH donne :</p>
 <ul>
@@ -399,6 +434,65 @@
   <li><a class="ex">Combine les datations sur charbon de l'US 10</a></li>
 </ul>
 <table><tr><td class="note">Au-delà de 12 lignes datées, la fiche ne garde que le récapitulatif, et le graphique les 40 premières densités. <b>Cellules fusionnées</b> : seule la première case d'une fusion a une valeur (le nom d'une carotte sur une seule ligne au lieu de toutes). À la jonction du classeur, SeldonH propose de <b>défusionner</b> (il recopie la valeur de la première case dans toute la plage et affiche la liste des plages, à vérifier) ou d'annuler pour refaire le tableau sans fusion. Un en-tête sur deux lignes (« Profondeur » au-dessus de « (cm) ») est réuni en « Profondeur (cm) ». Une cellule au format <i>date</i> dans Excel contient un numéro de jour (45000 = 2023), pas un âge : SeldonH le signale ; mettez ces cellules au format <i>Nombre</i>. Les anciens fichiers <b>.xls</b> sont à enregistrer en .xlsx.</td></tr></table>
+
+<h2 id="programmes">4 septies. Autres tableaux : mettre en forme, convertir, filtrer, calculer</h2>
+<p>Un tableau qui n'est pas un tableau de datations (mesures archéomagnétiques, coordonnées, résultats d'analyses…) est aussi gardé par SeldonH, qu'il soit collé dans la question ou joint avec 📎. Aucune datation n'en est tirée, mais on peut en faire autre chose :</p>
+<ul>
+  <li><a class="ex">Mets en forme ce tableau</a> — fait par SeldonH seul, sans le modèle de langage : tableau lisible, colonnes vides masquées, lien <i>Enregistrer ce tableau en CSV…</i> (collez le tableau après la phrase)</li>
+  <li><a class="ex">Garde seulement les échantillons dont le MAD est inférieur à 5, avec Nom, Inc et Dec</a></li>
+  <li><a class="ex">Trie le tableau par inclinaison décroissante</a></li>
+  <li><a class="ex">Calcule la moyenne de Fisher des inclinaisons et déclinaisons du tableau</a></li>
+  <li><a class="ex">Convertis la colonne Âge (ka) en années</a></li>
+</ul>
+<p>Pour ces demandes, l'assistant écrit un petit programme (JavaScript) que <b>SeldonH exécute sur votre ordinateur</b> ; les valeurs affichées viennent de l'exécution, jamais de l'assistant, comme pour la calculatrice. La fiche du résultat propose l'export CSV et garde le programme exécuté, replié (voir ci-dessous). Le programme lit les valeurs dans le tableau gardé : s'il contient des mesures qui ne figurent pas dans vos messages, SeldonH refuse de l'exécuter.</p>
+<table><tr><td class="note">Le programme est isolé : il n'a accès ni à vos fichiers, ni au réseau, et il est arrêté au bout de 5 secondes. Il peut utiliser les fonctions de la calculatrice et une moyenne de Fisher (N, inclinaison, déclinaison, R, k, α95). Les tirages aléatoires sont reproductibles (même résultat à chaque exécution). Traduire ou reformuler un texte que vous avez écrit est fait directement par l'assistant.</td></tr></table>
+
+<h3 id="programmes-ecrire">Voir, copier, modifier et relancer un programme</h3>
+<p>Dans la fiche du résultat, <b>▸ Voir le programme</b> déplie le programme exécuté, en blanc sur noir. <b>📋 Copier</b> le met dans le presse-papiers ; <b>↪ Réexécuter…</b> le place dans la question, où vous pouvez le modifier avant d'envoyer. Un programme écrit dans la question entre une ligne <code>```javascript</code> et une ligne <code>```</code> est exécuté directement par SeldonH, <b>sans le modèle de langage</b> (même sans modèle chargé), sur le tableau gardé dans la conversation. Ces deux lignes sont <b>obligatoires</b> (comme un bloc de code de R Markdown) : du code collé sans elles n'est pas exécuté. <code>```js</code> et <code>```script</code> sont aussi acceptés. Chaque programme exécuté est enregistré avec la conversation et dans l'export du prompt (rubrique « programmes »), pour la reproductibilité.</p>
+<p>Exemple exécutable tel quel, sans tableau :</p>
+<table width="100%" cellspacing="0" cellpadding="8"><tr><td bgcolor="#1e1e1e" style="background-color:#1e1e1e; border:none"><pre style="margin:0; white-space:pre-wrap"><span style="color:#f0f0f0">```javascript
+// Années calendaires (années astronomiques signées) → âges BP, sans tableau
+const annees = [-499, 0, 1200, 1950];
+show(annees.map(a =&gt; ({ "Année": a, "BP": seldon.calc("ADtoBP(" + a + ")") })));
+```</span></pre></td></tr></table>
+<p><a href="seldon://insert?q=%60%60%60javascript%0A%2F%2F%20Ann%C3%A9es%20calendaires%20%28ann%C3%A9es%20astronomiques%20sign%C3%A9es%29%20%E2%86%92%20%C3%A2ges%20BP%2C%20sans%20tableau%0Aconst%20annees%20%3D%20%5B-499%2C%200%2C%201200%2C%201950%5D%3B%0Ashow%28annees.map%28a%20%3D%3E%20%28%7B%20%22Ann%C3%A9e%22%3A%20a%2C%20%22BP%22%3A%20seldon.calc%28%22ADtoBP%28%22%20%2B%20a%20%2B%20%22%29%22%29%20%7D%29%29%29%3B%0A%60%60%60">↪ Mettre cet exemple dans la question</a></p>
+<p>Exemple sur un tableau de mesures archéomagnétiques collé ou joint plus tôt dans la conversation :</p>
+<table width="100%" cellspacing="0" cellpadding="8"><tr><td bgcolor="#1e1e1e" style="background-color:#1e1e1e; border:none"><pre style="margin:0; white-space:pre-wrap"><span style="color:#f0f0f0">```javascript
+// Moyenne de Fisher des échantillons dont le MAD est inférieur à 5
+// (tableau collé ou joint avec les colonnes Nom, MAD, Inc et Dec)
+const ok = table.rows.filter(r =&gt; r.MAD !== null &amp;&amp; r.MAD &lt; 5 &amp;&amp; r.Inc !== null &amp;&amp; r.Dec !== null);
+const f = seldon.fisher(ok.map(r =&gt; r.Inc), ok.map(r =&gt; r.Dec));
+print("Échantillons gardés :", ok.map(r =&gt; r.Nom).join(", "));
+show({ "N": f.n, "Inc (°)": f.inc.toFixed(1), "Dec (°)": f.dec.toFixed(1), "k": f.k.toFixed(1), "α95 (°)": f.a95.toFixed(1) });
+```</span></pre></td></tr></table>
+<p><a href="seldon://insert?q=%60%60%60javascript%0A%2F%2F%20Moyenne%20de%20Fisher%20des%20%C3%A9chantillons%20dont%20le%20MAD%20est%20inf%C3%A9rieur%20%C3%A0%205%0A%2F%2F%20%28tableau%20coll%C3%A9%20ou%20joint%20avec%20les%20colonnes%20Nom%2C%20MAD%2C%20Inc%20et%20Dec%29%0Aconst%20ok%20%3D%20table.rows.filter%28r%20%3D%3E%20r.MAD%20%21%3D%3D%20null%20%26%26%20r.MAD%20%3C%205%20%26%26%20r.Inc%20%21%3D%3D%20null%20%26%26%20r.Dec%20%21%3D%3D%20null%29%3B%0Aconst%20f%20%3D%20seldon.fisher%28ok.map%28r%20%3D%3E%20r.Inc%29%2C%20ok.map%28r%20%3D%3E%20r.Dec%29%29%3B%0Aprint%28%22%C3%89chantillons%20gard%C3%A9s%20%3A%22%2C%20ok.map%28r%20%3D%3E%20r.Nom%29.join%28%22%2C%20%22%29%29%3B%0Ashow%28%7B%20%22N%22%3A%20f.n%2C%20%22Inc%20%28%C2%B0%29%22%3A%20f.inc.toFixed%281%29%2C%20%22Dec%20%28%C2%B0%29%22%3A%20f.dec.toFixed%281%29%2C%20%22k%22%3A%20f.k.toFixed%281%29%2C%20%22%CE%B195%20%28%C2%B0%29%22%3A%20f.a95.toFixed%281%29%20%7D%29%3B%0A%60%60%60">↪ Mettre cet exemple dans la question</a></p>
+<table><tr><td class="note">Ce qu'un programme peut utiliser : <code>table.rows</code> (une ligne = un objet, ex. <code>r.Inc</code> ; nombres déjà lus, cases vides et « NA » → <code>null</code>), <code>table.headers</code> (noms exacts des colonnes ; une colonne en double devient « dec_2 »), <code>print(…)</code> pour du texte, <code>show(…)</code> pour un tableau (avec export CSV), <code>seldon.fisher(inclinaisons, déclinaisons)</code>, <code>seldon.stats(valeurs)</code> (n, moyenne, écart-type, médiane, min, max), <code>seldon.calc("formule")</code> (toutes les fonctions de la <a href="#calculatrice">calculatrice</a>), <code>Math.sin</code>, <code>Math.sqrt</code>… (angles en radians), <code>toFixed(1)</code> pour arrondir l'affichage.</td></tr></table>
+
+<h3 id="programmes-r">Programmes R</h3>
+<p>Si <b>R</b> est installé sur votre ordinateur (<a href="https://cran.r-project.org">cran.r-project.org</a>), SeldonH peut exécuter des programmes R avec <b>Rscript</b>. R n'est pas fourni avec SeldonH. Dans <b>Préférences</b>, indiquez le chemin de Rscript (vide : recherche automatique) et le <b>délai maximal</b> d'un programme (60 s par défaut). Pendant l'exécution, une fenêtre propose <b>Arrêter</b>.</p>
+<ul>
+  <li>Programme écrit dans la question entre une ligne <code>```r</code> et une ligne <code>```</code> : exécuté directement, sans le modèle de langage.</li>
+  <li>Programme proposé par l'assistant (si vous demandez R, ggplot2, rcarbon…) : SeldonH vous le <b>montre et demande confirmation</b> avant de l'exécuter, car R a accès à vos fichiers.</li>
+  <li>Le tableau gardé dans la conversation est le <code>data.frame</code> <code>table</code> (mêmes noms de colonnes ; cases vides → <code>NA</code>). <code>cat()</code> / <code>print()</code> écrivent du texte, <code>seldon_show(df)</code> affiche un tableau (avec export CSV), et <b>chaque graphique</b> (<code>plot</code>, <code>hist</code>, ggplot2…) s'ouvre dans le panneau de graphiques, avec une vignette dans la conversation ; il s'enregistre en SVG ou en PNG.</li>
+  <li>Les paquets utilisés sont ceux de votre installation de R ; SeldonH n'en installe aucun.</li>
+</ul>
+<p>Exemple exécutable tel quel, sans tableau :</p>
+<table width="100%" cellspacing="0" cellpadding="8"><tr><td bgcolor="#1e1e1e" style="background-color:#1e1e1e; border:none"><pre style="margin:0; white-space:pre-wrap"><span style="color:#f0f0f0">```r
+# Densité d'une loi normale, sans tableau (figure dans le panneau de graphiques)
+x &lt;- seq(-1000, 2000, by = 5)
+plot(x, dnorm(x, mean = 500, sd = 120), type = "l", lwd = 2, col = "steelblue",
+     xlab = "Année", ylab = "Densité", main = "N(500 ; 120)")
+seldon_show(data.frame(Annee = c(-499, 0, 1200), BP = 1950 - c(-499, 0, 1200)))
+```</span></pre></td></tr></table>
+<p><a href="seldon://insert?q=%60%60%60r%0A%23%20Densit%C3%A9%20d%27une%20loi%20normale%2C%20sans%20tableau%20%28figure%20dans%20le%20panneau%20de%20graphiques%29%0Ax%20%3C-%20seq%28-1000%2C%202000%2C%20by%20%3D%205%29%0Aplot%28x%2C%20dnorm%28x%2C%20mean%20%3D%20500%2C%20sd%20%3D%20120%29%2C%20type%20%3D%20%22l%22%2C%20lwd%20%3D%202%2C%20col%20%3D%20%22steelblue%22%2C%0A%20%20%20%20%20xlab%20%3D%20%22Ann%C3%A9e%22%2C%20ylab%20%3D%20%22Densit%C3%A9%22%2C%20main%20%3D%20%22N%28500%20%3B%20120%29%22%29%0Aseldon_show%28data.frame%28Annee%20%3D%20c%28-499%2C%200%2C%201200%29%2C%20BP%20%3D%201950%20-%20c%28-499%2C%200%2C%201200%29%29%29%0A%60%60%60">↪ Mettre cet exemple dans la question</a></p>
+<p>Exemple sur un tableau de mesures (colonne <code>Inc</code>) collé ou joint plus tôt dans la conversation :</p>
+<table width="100%" cellspacing="0" cellpadding="8"><tr><td bgcolor="#1e1e1e" style="background-color:#1e1e1e; border:none"><pre style="margin:0; white-space:pre-wrap"><span style="color:#f0f0f0">```r
+# Tableau de mesures collé ou joint : histogramme des inclinaisons et résumé
+hist(table$Inc, main = "Inclinaisons", xlab = "Inc (°)", col = "steelblue")
+seldon_show(data.frame(N = sum(!is.na(table$Inc)), Moyenne = mean(table$Inc, na.rm = TRUE),
+                       Ecart_type = sd(table$Inc, na.rm = TRUE)))
+```</span></pre></td></tr></table>
+<p><a href="seldon://insert?q=%60%60%60r%0A%23%20Tableau%20de%20mesures%20coll%C3%A9%20ou%20joint%20%3A%20histogramme%20des%20inclinaisons%20et%20r%C3%A9sum%C3%A9%0Ahist%28table%24Inc%2C%20main%20%3D%20%22Inclinaisons%22%2C%20xlab%20%3D%20%22Inc%20%28%C2%B0%29%22%2C%20col%20%3D%20%22steelblue%22%29%0Aseldon_show%28data.frame%28N%20%3D%20sum%28%21is.na%28table%24Inc%29%29%2C%20Moyenne%20%3D%20mean%28table%24Inc%2C%20na.rm%20%3D%20TRUE%29%2C%0A%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20Ecart_type%20%3D%20sd%28table%24Inc%2C%20na.rm%20%3D%20TRUE%29%29%29%0A%60%60%60">↪ Mettre cet exemple dans la question</a></p>
 
 <h2 id="modele">5. Créer un modèle ChronoModel</h2>
 <p>Décrivez votre site : événements (unités stratigraphiques, faits…), phases, âges avec leurs erreurs et relations « plus ancien que ». Le modèle de langage prépare une spécification, que SeldonH vérifie : si le modèle est complet, la réponse affiche « 📦 Modèle ChronoModel prêt » et le lien <i>💾 Enregistrer le modèle (.chr)</i> ; s'il manque quelque chose (un événement sans date, une relation peu claire, un nom inconnu), SeldonH le liste et n'enregistre rien tant que ce n'est pas complété. La spécification JSON n'est pas affichée ; demandez-la explicitement (« montre le JSON du modèle ») pour la voir.</p>
@@ -538,8 +632,9 @@ Les règles et connaissances, en Markdown, courtes et précises.
 <p>Tout reste sur l'ordinateur : aucune courbe n'est téléchargée.</p>
 
 <h3 id="density">Créer un fichier de densité pour ChronoModel</h3>
-<p>Le plugin <b>Density</b> de ChronoModel utilise une densité tabulée (fichier <code>.csv</code>) comme datation. SeldonH en crée une à partir d'une loi classique : <b>normale</b> (moyenne, écart-type), <b>log-normale</b> (médiane et facteur), <b>uniforme</b> (min, max), <b>triangulaire</b> (min, mode, max), <b>trapézoïdale</b> (min, début et fin du plateau, max), <b>exponentielle</b> (moyenne), <b>gamma</b> (moyenne et écart-type) ou <b>bêta</b> (α, β sur un intervalle).</p>
+<p>Le plugin <b>Density</b> de ChronoModel utilise une densité tabulée (fichier <code>.csv</code>) comme datation. SeldonH en crée une à partir d'une loi classique : <b>normale</b> (moyenne, écart-type), <b>log-normale</b> (médiane et facteur), <b>uniforme</b> (min, max), <b>triangulaire</b> (min, mode, max), <b>trapézoïdale</b> (min, début et fin du plateau, max), <b>exponentielle</b> (moyenne), <b>gamma</b> (forme et taux ou échelle, ou moyenne et écart-type), <b>log-Student-t</b> (μ, σ et degrés de liberté ν : log x = μ + σ·T, T de Student) ou <b>bêta</b> (α, β sur un intervalle).</p>
 <p>La loi est placée sur l'axe du temps : t = décalage + x, ou, pour une durée <b>comptée vers le passé</b>, t = décalage − x.</p>
+<p><b>Origine en âge cal BP.</b> Quand l'origine est un âge BP (par exemple une borne Ω d'un article qui écrit « Ω − θ suit une loi gamma »), donnez-la telle quelle : âge = Ω − x, x étant compté <b>vers le présent</b> (ou âge = Ω + x vers le passé). Les bornes du fichier peuvent aussi être données en âges BP. SeldonH fait la conversion : le fichier est toujours écrit en <b>années BC/AD</b>, le temps de ChronoModel (âge BP = 1950 − année). Les résultats de la fiche s'affichent dans votre format de date (<i>Préférences</i>).</p>
 
 <p><b>Exemple.</b> Un four est abandonné en 1200 ; sa dernière utilisation a eu lieu quelques décennies avant, le plus probablement une trentaine d'années, rarement plus d'un siècle. Une loi log-normale de médiane 30 ans et de facteur 2, comptée vers le passé depuis 1200, traduit cette connaissance :</p>
 <p><a class="ex">Crée un fichier de densité log-normale, médiane 30 ans, facteur 2, comptée vers le passé depuis 1200, nommé abandon_four</a></p>
@@ -556,6 +651,24 @@ Les règles et connaissances, en Markdown, courtes et précises.
 <p>Format du plugin Density : une ligne de commentaire, puis l'année de début (tmin), l'année de fin (tmax) et une valeur de densité par année, de tmin à tmax. Inutile de normaliser : ChronoModel ramène l'aire à 1.</p>
 <p>Relancez ChronoModel : la densité apparaît dans le plugin Density. Dans un modèle préparé par SeldonH, elle s'écrit <code>{"type":"density","curve":"abandon_four.csv"}</code>.</p>
 <p>Autres exemples : <a class="ex">Crée un fichier de densité uniforme entre 1100 et 1500 au pas de 10 ans</a> ; <a class="ex">Crée un fichier de densité triangulaire de 900 à 1000, mode 980</a>.</p>
+
+<h3 id="density-lois">Exemples : densité gaussienne, gamma et log-Student-t</h3>
+<p><b>Gaussienne.</b> Une date estimée à 500 av. J.-C. avec un écart-type de 40 ans :</p>
+<p><a class="ex">Crée un fichier de densité normale de moyenne -500 et d'écart-type 40, nommé date_gauss</a></p>
+<pre><code>{"method":"density_file","law":"normal","mean":-500,"sd":40,"name":"date_gauss"}</code></pre>
+<p>Fichier de −700 à −300 (± 5 écarts-types, 401 valeurs, pas 1 an) ; HPD à 95 % [−578 ; −422]. Pour une simple datation gaussienne, sans fichier, le plugin Gauss de ChronoModel suffit (<a class="ex" data-method="gauss">Date gaussienne 500 av. J.-C. ± 40 ans</a> dans SeldonH).</p>
+
+<p><b>Gamma, origine en âge BP.</b> Un spécialiste du mobilier place le dépôt après une borne Ω = 2423,44 cal BP, la distance Ω − θ suivant une loi gamma de forme 2 et de taux 0,13481 (mobilier 3 de Buck, <i>JAS</i> 2026) :</p>
+<p><a class="ex">Crée un fichier de densité gamma de forme 2 et de taux 0,13481, comptée vers le présent depuis 2423,44 cal BP, de 2850 à 2000 cal BP au pas de 0,5 an, nommé F03_ctx5_Gamma</a></p>
+<pre><code>{"method":"density_file","law":"gamma","shape":2,"rate":0.13481,
+ "offset_bp":2423.44,"age_bp_min":2000,"age_bp_max":2850,"step":0.5,"name":"F03_ctx5_Gamma"}</code></pre>
+<p>Le fichier va de −900 à −50 (1701 valeurs) et la densité commence à −473,44 (= 1950 − 2423,44). Médiane −461 (2411 cal BP), mode −466 (2416 cal BP), HPD à 95 % [−473 ; −438], soit [2423 ; 2388] cal BP.</p>
+
+<p><b>Log-Student-t.</b> Même principe avec une queue plus lourde vers le présent : log(Ω − θ) suit une loi de Student de position μ = 2,8375, d'échelle σ = 1,17144 et à 5 degrés de liberté, Ω = 2403,62 cal BP (mobilier 1) :</p>
+<p><a class="ex">Crée un fichier de densité log-Student-t, mu 2,8375, sigma 1,17144, 5 degrés de liberté, comptée vers le présent depuis 2403,62 cal BP, de 2850 à 2000 cal BP au pas de 0,5 an, nommé F01_ctx2_LogT</a></p>
+<pre><code>{"method":"density_file","law":"logt","mu":2.8375,"sigma":1.17144,"df":5,
+ "offset_bp":2403.62,"age_bp_min":2000,"age_bp_max":2850,"step":0.5,"name":"F01_ctx2_LogT"}</code></pre>
+<p>Médiane −437 (2387 cal BP), mode −450 (2400 cal BP), HPD à 95 % [−454 ; −333], soit [2404 ; 2283] cal BP. SeldonH avertit que ces bornes ne contiennent que 98,2 % de la loi : la queue au-delà de 2000 cal BP est coupée, et ChronoModel renormalise sur le reste. Élargissez les bornes si cette queue compte. Les degrés de liberté sont toujours à donner : SeldonH ne les choisit pas.</p>
 
 <h2 id="reglages">9. Préférences</h2>
 <p>Menu <i>Édition &gt; Préférences…</i> :</p>

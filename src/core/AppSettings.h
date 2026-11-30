@@ -59,6 +59,10 @@ struct AppSettings {
     // Commentaire du modèle après un calcul de SeldonH : 0 jamais (calculatrice), 1 si la question demande une explication,
     // 2 toujours. Sans commentaire, la fiche de SeldonH suffit ; un lien « Demander un commentaire » reste proposé.
     int     calcComment = 1;
+    // Programmes R (30/11/2026) : exécutés par Rscript, externe, s'il est installé. Chemin vide = recherche automatique
+    // (PATH et emplacements usuels). Délai maximal d'un programme, en secondes (R démarre lentement : 60 s par défaut).
+    QString rscriptPath;
+    int     rTimeout    = 60;
     int     skillChars  = 6000;      // budget de texte des compétences injectées par question (≈ 1 700 tokens)
     QString skillsDir;               // dossier des compétences utilisateur
     QString curvesDir;               // dossier des courbes de référence de l'utilisateur (sous-dossiers 14C, F14C, AM)
@@ -182,6 +186,8 @@ struct AppSettings {
         a.dateFormat  = s.value("display/dateFormat", a.dateFormat).toString();
         a.decimals    = std::clamp(s.value("display/decimals", a.decimals).toInt(), -1, 6);
         a.keepHistory = s.value("history/keep", true).toBool();
+        a.rscriptPath = s.value("r/rscript").toString();
+        a.rTimeout    = std::clamp(s.value("r/timeout", a.rTimeout).toInt(), 5, 3600);
         return a;
     }
 
@@ -197,6 +203,8 @@ struct AppSettings {
         s.setValue("gen/thinking", thinking);
         s.setValue("display/showThinking", showThinking);
         s.setValue("gen/calcComment", calcComment);
+        s.setValue("r/rscript", rscriptPath);
+        s.setValue("r/timeout", rTimeout);
         s.setValue("skills/chars", skillChars);
         s.setValue("skills/dir", skillsDir);
         s.setValue("curves/dir", curvesDir);

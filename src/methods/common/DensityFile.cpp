@@ -79,11 +79,32 @@ bool flag(const QJsonObject& o, const char* key)
 
 QString nb(double v) { return QString::number(v, 'g', 10); }
 
+// Densité de la loi de Student réduite à ν degrés de liberté.
+double studentPdf(double z, double df)
+{
+    const double c = std::lgamma(0.5 * (df + 1)) - std::lgamma(0.5 * df) - 0.5 * std::log(df * kPi);
+    return std::exp(c - 0.5 * (df + 1) * std::log1p(z * z / df));
+}
+
+// Quantile p (> 0,5) de la loi de Student : intégration (Simpson) de la densité depuis 0, puis interpolation.
+double studentQuantile(double p, double df)
+{
+    const double target = p - 0.5, h = 0.005, zMax = 1e4;
+    double z = 0.0, F = 0.0;
+    while (z < zMax) {
+        const double dF = h / 6.0 * (studentPdf(z, df) + 4.0 * studentPdf(z + 0.5 * h, df) + studentPdf(z + h, df));
+        if (F + dF >= target) return z + h * (target - F) / dF;
+        F += dF; z += h;
+    }
+    return zMax;
+}
+
 QString frenchName(const QString& law)
 {
     static const QHash<QString, QString> m = {
         { "normal", "normale" }, { "lognormal", "lognormale" }, { "uniform", "uniforme" }, { "triangular", "triangulaire" },
-        { "trapezoidal", "trapezoidale" }, { "exponential", "exponentielle" }, { "gamma", "gamma" }, { "beta", "beta" } };
+        { "trapezoidal", "trapezoidale" }, { "exponential", "exponentielle" }, { "gamma", "gamma" }, { "beta", "beta" },
+        { "logt", "log-student-t" } };
     return m.value(law, law);
 }
 
@@ -102,7 +123,9 @@ QString densityLaw(const QString& name)
         { "triangular", "triangular" }, { "triangulaire", "triangular" }, { "triangle", "triangular" },
         { "trapezoidal", "trapezoidal" }, { "trapezoidale", "trapezoidal" }, { "trapeze", "trapezoidal" }, { "trapezoid", "trapezoidal" },
         { "exponential", "exponential" }, { "exponentielle", "exponential" }, { "exponentiel", "exponential" },
-        { "gamma", "gamma" }, { "beta", "beta" } };
+        { "gamma", "gamma" }, { "beta", "beta" },
+        { "logt", "logt" }, { "log t", "logt" }, { "log student", "logt" }, { "log student t", "logt" }, { "logstudent", "logt" },
+        { "log studentt", "logt" }, { "logstudent t", "logt" }, { "student log", "logt" }, { "log t student", "logt" } };
     return m.value(s);
 }
 
@@ -120,6 +143,7 @@ DensityFileResult buildDensityFile(const QJsonObject& o)
     // Densité de la variable x de la loi, et son étendue utile [xlo ; xhi].
     std::function<double(double)> pdf;
     double xlo = 0.0, xhi = 0.0;
+    bool logtDefaultRange = false;
     const QString& L = R.law;
     if (L == QLatin1String("normal")) {
         double m = num(o, "mean"), s = num(o, "sd");
@@ -196,6 +220,24 @@ DensityFileResult buildDensityFile(const QJsonObject& o)
         };
         xlo = 0.0; xhi = k * th + 10.0 * std::sqrt(k) * th;
         R.description = QStringLiteral("loi gamma (forme %1, échelle %2 ; moyenne %3)").arg(nb(k), nb(th), nb(k * th));
+    } else if (L == QLatin1String("logt")) {
+        // log x = mu + sigma·T, T de Student à df degrés de liberté (Buck, JAS 2026, éq. 14, avec x = Ω − θ).
+        double mu = num(o, "mu"), sg = num(o, "sigma"), df = num(o, "df");
+        if (std::isnan(mu)) mu = num(o, "meanlog");
+        if (std::isnan(mu)) { const double med = num(o, "median"); if (med > 0) mu = std::log(med); }
+        if (std::isnan(sg)) sg = num(o, "sdlog");
+        if (std::isnan(df)) df = num(o, "nu");
+        if (!std::isfinite(mu) || !(sg > 0) || !(df > 0))
+            return fail(QStringLiteral("loi log-Student-t : « mu » (ou « median » > 0), « sigma » > 0 et « df » > 0 (degrés de liberté) requis"));
+        pdf = [=](double x) {
+            if (x <= 0) return 0.0;
+            return studentPdf((std::log(x) - mu) / sg, df) / (x * sg);
+        };
+        // Queue lourde : étendue par défaut jusqu'au quantile 99 % (le fichier est renormalisé par ChronoModel).
+        const double zq = studentQuantile(0.99, df);
+        xlo = 0.0; xhi = std::exp(std::min(mu + zq * sg, mu + std::log(1e6)));
+        logtDefaultRange = true;
+        R.description = QStringLiteral("loi log-Student-t (μ %1, σ %2, ν %3 ; médiane %4)").arg(nb(mu), nb(sg), nb(df), nb(std::exp(mu)));
     } else {   // beta
         const double al = num(o, "alpha"), be = num(o, "beta");
         double a = num(o, "min"), b = num(o, "max");
@@ -213,19 +255,37 @@ DensityFileResult buildDensityFile(const QJsonObject& o)
     }
 
     // Placement sur l'axe du temps : t = offset + x, ou t = offset − x (durée comptée vers le passé).
+    // Origine en âge cal BP (offset_bp, ex. la borne Ω de Buck, JAS 2026) : θ = Ω − x en BP (vers le présent), soit
+    // t = (1950 − Ω) + x en BC/AD ; reverse : θ = Ω + x en BP (vers le passé), t = (1950 − Ω) − x. ChronoModel compte
+    // le temps en BC/AD (âge BP = 1950 − t) : le fichier est toujours écrit en BC/AD.
     double offset = num(o, "offset");
+    double offsetBp = num(o, "offset_bp");
+    if (std::isnan(offsetBp)) offsetBp = num(o, "omega_bp");
+    if (std::isnan(offsetBp)) offsetBp = num(o, "omega");
+    const bool bp = !std::isnan(offsetBp);
+    if (bp && !std::isnan(offset))
+        return fail(QStringLiteral("donner « offset » (année BC/AD) ou « offset_bp » (âge cal BP), pas les deux"));
+    if (bp) offset = 1950.0 - offsetBp;
     if (std::isnan(offset)) offset = 0.0;
     const bool reverse = flag(o, "reverse");
     const double sgn = reverse ? -1.0 : 1.0;
-    if (reverse) R.placement = QStringLiteral("t = %1 − x (compté vers le passé)").arg(nb(offset));
+    if (bp) R.placement = reverse ? QStringLiteral("âge = %1 + x cal BP (compté vers le passé), soit t = %2 − x en BC/AD").arg(nb(offsetBp), nb(offset))
+                                  : QStringLiteral("âge = %1 − x cal BP, soit t = %2 + x en BC/AD").arg(nb(offsetBp), nb(offset));
+    else if (reverse) R.placement = QStringLiteral("t = %1 − x (compté vers le passé)").arg(nb(offset));
     else if (offset != 0.0) R.placement = QStringLiteral("t = %1 + x").arg(nb(offset));
 
     // Bornes du fichier (années) : données, sinon étendue de la loi arrondie à l'année.
     const double tA = offset + sgn * xlo, tB = offset + sgn * xhi;
     double tmin = std::floor(std::min(tA, tB)), tmax = std::ceil(std::max(tA, tB));
-    const bool userMin = !std::isnan(num(o, "tmin")), userMax = !std::isnan(num(o, "tmax"));
+    bool userMin = !std::isnan(num(o, "tmin")), userMax = !std::isnan(num(o, "tmax"));
     if (userMin) tmin = num(o, "tmin");
     if (userMax) tmax = num(o, "tmax");
+    // Bornes en âge cal BP : l'âge le plus jeune donne la fin (tmax), le plus vieux le début (tmin).
+    const double bpYoung = num(o, "age_bp_min"), bpOld = num(o, "age_bp_max");
+    if ((!std::isnan(bpYoung) && userMax) || (!std::isnan(bpOld) && userMin))
+        return fail(QStringLiteral("bornes données deux fois : en BC/AD (tmin, tmax) et en âge BP (age_bp_min, age_bp_max)"));
+    if (!std::isnan(bpYoung)) { tmax = 1950.0 - bpYoung; userMax = true; }
+    if (!std::isnan(bpOld))   { tmin = 1950.0 - bpOld;   userMin = true; }
     if (!(tmax > tmin)) return fail(QStringLiteral("bornes du fichier invalides : tmin (%1) doit être inférieur à tmax (%2)").arg(nb(tmin), nb(tmax)));
 
     // Grille régulière : nombre de valeurs donné, ou pas donné (tmax ajusté pour un pas exact), sinon ≈ 1 an.
@@ -265,6 +325,9 @@ DensityFileResult buildDensityFile(const QJsonObject& o)
     double area = 0.0;
     for (int k = 1; k < n; ++k) area += 0.5 * (v[k] + v[k - 1]) * step;
     if (!(area > 0)) return fail(QStringLiteral("densité nulle sur [%1 ; %2] : vérifiez tmin, tmax et offset").arg(nb(tmin), nb(tmax)));
+    if (logtDefaultRange && !(userMin && userMax))
+        R.warnings << QStringLiteral("loi log-Student-t à queue lourde : sans bornes données, le fichier s'arrête au quantile 99 % "
+                                     "(ChronoModel renormalise sur [tmin ; tmax]).");
     if ((userMin || userMax) && area < 0.99)
         R.warnings << QStringLiteral("les bornes du fichier ne contiennent que %1 % de la loi (ChronoModel renormalise sur [tmin ; tmax]).")
                           .arg(QString::number(100.0 * area, 'f', 1));

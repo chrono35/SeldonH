@@ -1,4 +1,6 @@
 QT += widgets network svg
+# Moteur JavaScript (QJSEngine) : programmes écrits par le modèle et exécutés par SeldonH (src/core/ScriptRunner, 27/11/2026).
+QT += qml
 # Lecteur zip de Qt (QZipReader, API privée de QtGui) : lecture des classeurs .xlsx et .ods (src/core/Spreadsheet).
 QT += gui-private
 
@@ -26,6 +28,8 @@ SOURCES += \
     src/core/DecisionTree.cpp \
     src/core/Report.cpp \
     src/core/Calculator.cpp \
+    src/core/ScriptRunner.cpp \
+    src/core/RRunner.cpp \
     src/core/AutoTune.cpp \
     src/core/Spreadsheet.cpp \
     src/core/DocxWriter.cpp \
@@ -63,6 +67,8 @@ HEADERS += \
     src/core/DecisionTree.h \
     src/core/Report.h \
     src/core/Calculator.h \
+    src/core/ScriptRunner.h \
+    src/core/RRunner.h \
     src/core/ChronoResults.h \
     src/core/ConversationStore.h \
     src/llm/CpuTopology.h \

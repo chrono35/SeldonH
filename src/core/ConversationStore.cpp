@@ -133,6 +133,7 @@ QJsonObject ConversationStore::toJson(const Conversation& c)
         if (!t.suites.isEmpty())     o["suites"] = QJsonArray::fromStringList(t.suites);
         if (!t.skillIds.isEmpty())   o["skills"] = QJsonArray::fromStringList(t.skillIds);
         if (!t.prompt.isEmpty())     o["prompt"] = t.prompt;
+        if (!t.scripts.isEmpty())    o["scripts"] = t.scripts;
         turns.append(o);
     }
     QJsonArray display;
@@ -179,6 +180,7 @@ bool ConversationStore::fromJson(const QJsonObject& o, Conversation& out, QStrin
         for (const QJsonValue& q : t.value("suites").toArray()) s.suites << q.toString();
         for (const QJsonValue& id : t.value("skills").toArray()) s.skillIds << id.toString();
         s.prompt = t.value("prompt").toObject();
+        s.scripts = t.value("scripts").toArray();
         c.turns.append(s);
     }
     for (const QJsonValue& v : o.value("display").toArray()) {

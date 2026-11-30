@@ -57,6 +57,10 @@ public:
     // Raisonnement du modèle : affiché pendant qu'il s'écrit puis replié (lien seldon://thinking/<index> pour le déplier).
     void setShowThinking(bool on);
     void toggleThinking(int index);
+    // Programme d'une fiche (30/11/2026) : replié (« ▸ Voir le programme ») ou affiché en blanc sur noir.
+    void toggleCode(int index);
+    QString codeOf(int index, int k = 0) const;   // k-ième programme de la fiche (vide si absent)
+    QString codeLanguageOf(int index, int k = 0) const;   // son langage : "javascript" ou "r"
 
     // Rappel d'une figure du panneau de droite : vignette cliquable (lien seldon://figure/<id>). setFigure remplace
     // l'image d'une figure déjà rappelée (datations ajoutées à la même figure).
@@ -105,6 +109,7 @@ private:
         bool    thinkingOpen = false;
         bool    final = false;           // réponse terminée (le raisonnement est alors replié)
         bool    thinkingShown = false;   // raisonnement déplié par l'utilisateur (lien « ▸ Raisonnement »)
+        bool    codeShown = false;       // programme de la fiche déplié (lien « ▸ Voir le programme »)
         int     figure = -1;   // Figure : identifiant de la première image
         QVector<int> figs;     // vignettes de la boîte (fiche de calcul ou boîte « Graphique »)
         QString plain;         // User : texte brut de la question

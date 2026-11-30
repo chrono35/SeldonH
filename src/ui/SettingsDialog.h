@@ -69,6 +69,7 @@ public slots:
 private slots:
     void browseModel();
     void browseSkills();
+    void browseRscript();
     void updateBackendRows();
     void listRemoteModels();
     void updateHttpWarning();
@@ -133,6 +134,9 @@ private:
     QPlainTextEdit* userPrompt_;
     QComboBox*      dateFormat_;
     QSpinBox*       decimals_;
+    QLineEdit*      rscript_;           // programmes R : chemin de Rscript (vide = recherche automatique)
+    QSpinBox*       rTimeout_;          // délai maximal d'un programme R (s)
+    QLabel*         rStatus_;
 };
 
 } // namespace seldon

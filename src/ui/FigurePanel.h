@@ -65,6 +65,20 @@ struct CurveSeries {
     QVector<double>  x2;             // "x2" : abscisses du bord y2 (défaut : x) ; densité verticale d'une mesure sur l'axe
     double           alpha = 0.25;
     bool             bandLine = false;
+    // Graphiques de la calculatrice (30/11/2026) :
+    bool             bars = false;    // "bars": true -> barres de 0 à y, centrées sur x, de largeur "barwidth" (histogramme)
+    double           barWidth = 0.0;
+    bool             markers = false; // "markers": true -> trait ET points (courbe X/Y de mesures)
+    QVector<double>  xerr, yerr;      // "xerr", "yerr" : barres d'erreur (± valeur, nombre ou liste), avec petits traits aux bouts
+};
+
+// Boîte à moustaches (30/11/2026) : quartiles (Q1, médiane, Q3), moustaches (valeurs extrêmes à moins de 1,5 × l'écart
+// interquartile des quartiles, règle de Tukey) et valeurs isolées au-delà. JSON : "boxes": [{ "name", "q1", "median", "q3",
+// "low", "high", "outliers": [...] }] ; une boîte par catégorie de l'axe horizontal.
+struct BoxStat {
+    QString         name;
+    double          q1 = 0, median = 0, q3 = 0, low = 0, high = 0;
+    QVector<double> outliers;
 };
 
 struct CurveSpec {
@@ -85,6 +99,7 @@ struct CurveSpec {
     // Une série par ligne ("layout": "rows").
     bool                 rows = false;
     QVector<CurveSeries> series;
+    QVector<BoxStat>     boxes;       // boîtes à moustaches (axe horizontal à catégories : leurs noms)
 
     bool stacked() const { return rows && series.size() > 1; }
 
@@ -111,6 +126,32 @@ private:
     CurveSpec spec_;
 };
 
+// Figure produite par un programme externe (R, 30/11/2026) : image SVG ou PNG gardée telle quelle (export dans son format
+// d'origine), affichée à l'échelle de l'onglet en gardant ses proportions. JSON d'un bloc plot :
+//   { "title": "…", "image": { "format": "svg" | "png", "data": "<base64>" } }
+class ImageFigure : public QWidget {
+    Q_OBJECT
+public:
+    ImageFigure(const QByteArray& data, bool svg, QWidget* parent = nullptr);
+    bool isValid() const;
+    bool isSvg() const { return svg_; }
+    const QByteArray& data() const { return data_; }
+    QSize naturalSize() const;                       // taille propre de l'image (points ; SVG : sa boîte)
+    QImage render(const QSize& size) const;          // dessin à `size`, proportions gardées, fond blanc
+    // Lit le JSON « image » ; nullptr si absent ou illisible.
+    static ImageFigure* fromJson(const QJsonObject& o);
+    static bool isImageJson(const QJsonObject& o) { return o.contains(QStringLiteral("image")); }
+    // JSON d'une image (pour un bloc plot, l'historique et les vignettes).
+    static QJsonObject toJson(const QByteArray& data, bool svg, const QString& title);
+protected:
+    void paintEvent(QPaintEvent*) override;
+private:
+    void paintTo(QPainter& p, const QRect& r) const;
+    QByteArray data_;
+    bool       svg_ = false;
+    QImage     raster_;
+};
+
 class FigurePanel : public QWidget {
     Q_OBJECT
 public:
@@ -123,7 +164,7 @@ public:
     // Image nulle si le JSON est inexploitable.
     static QImage thumbnailJson(const QJsonObject& o, int width, qreal dpr);
     void addCurves(const CurveSpec& spec);
-    // Onglet de courbes ajouté en dernier (nul s'il a été fermé).
+    // Onglet de courbes (ou d'image) ajouté en dernier (nul s'il a été fermé).
     QWidget* lastCurves() const { return lastCurves_; }
     // Remplace le contenu d'un onglet de courbes existant (ex. datations supplémentaires de la même question).
     bool replaceCurvesJson(QWidget* page, const QJsonObject& o, QString* err = nullptr);
@@ -137,7 +178,7 @@ private slots:
 
 private:
     QTabWidget* tabs_;
-    QPointer<CurveWidget> lastCurves_;
+    QPointer<QWidget> lastCurves_;           // dernier onglet de courbes ou d'image ajouté
     QWidget*    placeholder_;
     void updatePlaceholder();
 };

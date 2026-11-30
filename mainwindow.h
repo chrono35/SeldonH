@@ -149,6 +149,7 @@ private:
         QStringList suites;             // suites proposées sous la réponse (affichage seulement ; montrées sous la dernière réponse)
         bool        levelEstimate = false;  // relation entre niveaux du modèle calculée par SeldonH : pas de nouveau modèle
         QString     curveType;              // modèle en mode courbe (chemin de l'arbre) : vector, spherical, univariate…
+        QJsonArray  scripts;                // programmes exécutés pendant ce tour : {code, origine, date, erreur} (export du prompt)
     };
     QVector<QJsonObject> turnRuns_;
     bool turnHasResults_ = false;       // journaux de ChronoModel joints à la question en cours     // demandes calculées par SeldonH pendant le tour en cours (pour les suites)
@@ -167,6 +168,7 @@ private:
     void onClassified(const seldon::GenStats& st, bool failed);
     QString treeDetector(const QString& node) const;         // réponse sûre de SeldonH à un nœud, sans le modèle (vide sinon)                          // un bloc calcul de la réponse en cours sera exécuté (boucle d'agent)
     void finishCalcOnly(const QString& shown = QString());  // termine le dernier tour sans génération (mode calculatrice)
+    void applyROptions();                                        // Préférences → programmes R (Rscript, délai maximal)
     void applyRunExtras(const seldon::RunOutcome& out);           // modèle ChronoModel préparé par SeldonH (tableau) : dessiné, gardé
     bool saveChrSpec(const QJsonObject& spec);              // enregistre un modèle (spécification du bloc chronomodel) en .chr
     void saveTableCsv(const QUrl& url);                     // lien « Enregistrer ces lignes en CSV… »
