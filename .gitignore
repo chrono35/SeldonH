@@ -104,6 +104,14 @@ CMakeLists.txt.user*
 /QtInstaller_SeldonH/staging/
 /QtInstaller_SeldonH/dmg_content/
 *.bak
+/prompt/*.json
+/resources/icons/_ancien/*.png
+/resources/icons/_ancien/2026-11-12_fond_nuit/*.icns
+/resources/icons/_ancien/2026-11-12_fond_nuit/*.png
 /tests
 /tests
 /Documents/_to_delete
+/_to_delete
+/resources/icons/propositions
+/resources/icons/_ancien
+/QtInstaller_SeldonH/installer-config/_ancien
