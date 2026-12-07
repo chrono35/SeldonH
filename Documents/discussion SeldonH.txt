@@ -20,7 +20,7 @@ s : Inclinaison magnétique de 65∘ avec une incertitude de 1∘ (α95 = 1).
 
 
 https://albert.api.etalab.gouv.fr/v1
-sk-eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyX2lkIjo5Mzg3LCJ0b2tlbl9pZCI6OTkzNywiZXhwaXJlcyI6MTgwMDYxNDQyMX0.LVkKh9CEnGO97sO_PzMWCmsBbn3l1U7bduNEsBO6CHM
+
 
 https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions
 
