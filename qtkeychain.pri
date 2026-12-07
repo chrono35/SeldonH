@@ -26,6 +26,11 @@ exists($$QTKEYCHAIN_PREFIX/include/qt6keychain/keychain.h) {
     } else {
         QMAKE_RPATHDIR += $$QTKEYCHAIN_PREFIX/lib     # développement ; remplacé par $ORIGIN/lib au déploiement
     }
-} else {
-    warning("QtKeychain introuvable dans $$QTKEYCHAIN_PREFIX : la clé API sera enregistrée en clair. Exécutez scripts/build_qtkeychain.sh (ou scripts\\build_qtkeychain_win.bat)")
-}
+    } else: unix:!macx:exists(/usr/include/qt6keychain/keychain.h) {
+        # Linux avec le Qt de la distribution : paquet qt6keychain-dev (Debian/Ubuntu)
+        DEFINES += SELDON_HAS_QTKEYCHAIN
+        LIBS += -lqt6keychain
+        message("QtKeychain du système utilisé (/usr/include/qt6keychain)")
+    } else {
+        warning("QtKeychain introuvable dans $$QTKEYCHAIN_PREFIX : la clé API sera enregistrée en clair. Exécutez scripts/build_qtkeychain.sh (ou scripts\\build_qtkeychain_win.bat), ou sous Debian : sudo apt install qt6keychain-dev")
+    }
