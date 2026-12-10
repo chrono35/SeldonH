@@ -51,6 +51,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
 #include <QMenu>
 #include <QMenuBar>
 #include <QInputDialog>
+#include <QTimer>
+#include <QBuffer>
 #include <QMessageBox>
 #include <QEventLoop>
 #include <QProcess>
@@ -80,6 +82,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 #include "src/core/Provenance.h"
 #include "src/core/Stratigraphy.h"
 #include "src/core/DecisionTree.h"
+#include "src/core/RouteDetectors.h"
 #include "src/core/ScriptRunner.h"
 #include "src/core/RRunner.h"
 #include "src/core/Report.h"
@@ -115,6 +118,8 @@ MainWindow::MainWindow(QWidget *parent)
     resize(1280, 800);
     // Formules « expr » du modèle de langage : même calculatrice que la conversation (« ans », variables).
     MethodRunner::setSharedCalculator(&calc_);
+    // Détecteurs cités par l'arbre de décision (clé « detecteurs » de arbre.json).
+    seldon::decision::registerBuiltinDetectors();
     // Programmes JavaScript écrits par le modèle (mise en forme, conversion, filtrage, calculs sur un tableau) : SeldonH
     // les exécute (QJSEngine, isolé : ni fichiers ni réseau) et affiche le résultat (27/11/2026).
     seldon::script::install();
@@ -378,11 +383,23 @@ void MainWindow::buildUi()
         f.setBold(true);
         convTitle_->setFont(f);
     }
+    // Titre modifiable (02/12/2026) : bouton crayon ou double-clic sur le titre ; un titre vide revient au titre automatique.
+    convTitle_->installEventFilter(this);
+    renameBtn_ = new QToolButton;
+    renameBtn_->setText(QStringLiteral("✎"));
+    renameBtn_->setAutoRaise(true);
+    renameBtn_->setCursor(Qt::PointingHandCursor);
+    renameBtn_->setAccessibleName(tr("Renommer la conversation"));
+    renameBtn_->setToolTip(tr("<b>Renommer la conversation</b><br>Le titre sert dans l'historique et dans le rapport de "
+                              "synthèse. Laissez-le vide pour revenir au titre automatique (première question). "
+                              "Double-cliquer sur le titre fait de même."));
+    connect(renameBtn_, &QToolButton::clicked, this, [this] { renameConversation(); });
     auto* titleBar = new QHBoxLayout;
     titleBar->setContentsMargins(0, 0, 0, 2);
     titleBar->setSpacing(6);
     titleBar->addWidget(newConvBtn_);
     titleBar->addWidget(convTitle_, 1);
+    titleBar->addWidget(renameBtn_);
     updateConvTitle();
 
     auto* left = new QWidget;
@@ -429,6 +446,7 @@ void MainWindow::buildUi()
     connect(historyStrip_, &QAbstractButton::clicked, this, [this] { setHistoryVisible(historyStrip_->isChecked()); });
     connect(history_, &HistoryPanel::openRequested, this, &MainWindow::openConversation);
     connect(history_, &HistoryPanel::deleteRequested, this, &MainWindow::deleteConversation);
+    connect(history_, &HistoryPanel::renameRequested, this, &MainWindow::renameConversation);
     connect(history_, &HistoryPanel::deleteAllRequested, this, &MainWindow::deleteAllConversations);
 
     modelLabel_ = new QLabel(tr("Aucun modèle"));
@@ -707,10 +725,84 @@ void MainWindow::updateConvTitle()
     for (const Turn& t : std::as_const(turns_))
         if (!t.synthetic) { title = Conversation::makeTitle(t.question); break; }
     const bool empty = title.isEmpty();
+    if (!empty && !convCustomTitle_.isEmpty()) title = convCustomTitle_;
     if (empty) title = tr("Nouvelle conversation");
     convTitle_->setText(title);
-    convTitle_->setToolTip(empty ? QString() : title);
+    convTitle_->setToolTip(empty ? QString() : title + tr("\n(double-clic : renommer)"));
     convTitle_->setEnabled(!empty);                   // grisé tant qu'aucune question n'a été posée
+    if (renameBtn_) renameBtn_->setEnabled(!empty);
+}
+
+bool MainWindow::eventFilter(QObject* watched, QEvent* event)
+{
+    if (watched == convTitle_ && event->type() == QEvent::MouseButtonDblClick && convTitle_->isEnabled()) {
+        renameConversation();
+        return true;
+    }
+    return QMainWindow::eventFilter(watched, event);
+}
+
+QString MainWindow::askConversationTitle(const QString& current, bool custom)
+{
+    bool ok = false;
+    QString t = QInputDialog::getText(this, tr("Renommer la conversation"),
+                                      tr("Titre de la conversation (vide : titre automatique, d'après la première question) :"),
+                                      QLineEdit::Normal, custom ? current : QString(), &ok);
+    if (!ok) return QStringLiteral("\x01");
+    t = t.simplified();
+    constexpr int kMax = 120;
+    if (t.size() > kMax) t = t.left(kMax).trimmed();
+    return t;
+}
+
+// Renommer une conversation (02/12/2026) : la conversation affichée (titre de la barre, historique, rapport), ou une
+// conversation de l'historique sans l'ouvrir. Le fichier est réécrit sans changer sa date de mise à jour (même place
+// dans la liste).
+void MainWindow::renameConversation(const QString& id)
+{
+    if (id.isEmpty() || id == convId_) {
+        if (!convTitle_ || !convTitle_->isEnabled()) {
+            statusBar()->showMessage(tr("Posez d'abord une question : la conversation aura alors un titre à modifier."), 5000);
+            return;
+        }
+        const QString t = askConversationTitle(convTitle_->text(), !convCustomTitle_.isEmpty());
+        if (t == QStringLiteral("\x01")) return;
+        convCustomTitle_ = t;
+        updateConvTitle();
+        if (!settings_.keepHistory || convId_.isEmpty()) return;
+        Conversation c;
+        if (store_.load(convId_, c)) {                    // déjà enregistrée : titre seul, date de mise à jour gardée
+            c.customTitle = !t.isEmpty();
+            c.title = c.customTitle ? t : convTitle_->text();
+            QString err;
+            if (store_.save(c, &err)) touchHistoryEntry(c);
+            else statusBar()->showMessage(tr("Historique : titre non enregistré (%1)").arg(err), 8000);
+        } else {
+            saveCurrent();
+        }
+        return;
+    }
+    Conversation c;
+    QString err;
+    if (!store_.load(id, c, &err)) {
+        QMessageBox::warning(this, tr("Renommer la conversation"), tr("Cette conversation n'a pas pu être lue :\n%1").arg(err));
+        refreshHistory();
+        return;
+    }
+    const QString t = askConversationTitle(c.title, c.customTitle);
+    if (t == QStringLiteral("\x01")) return;
+    c.customTitle = !t.isEmpty();
+    if (c.customTitle) c.title = t;
+    else {
+        c.title = QStringLiteral("Conversation");
+        for (const StoredTurn& s : std::as_const(c.turns))
+            if (!s.synthetic) { c.title = Conversation::makeTitle(s.question); break; }
+    }
+    if (!store_.save(c, &err)) {
+        QMessageBox::warning(this, tr("Renommer la conversation"), tr("Titre non enregistré : %1").arg(err));
+        return;
+    }
+    touchHistoryEntry(c);
 }
 
 void MainWindow::chooseModel()
@@ -892,8 +984,11 @@ QJsonObject MainWindow::promptSnapshot(const QJsonArray& messages, const Samplin
                         { "engine", engine }, { "sampling", sampling }, { "messages", messages } };
 }
 
-QJsonArray MainWindow::expandPromptMessages(const QJsonArray& messages) const
+QJsonArray MainWindow::expandPromptMessages(const QJsonArray& messages, int forTurn) const
 {
+    // Export d'un tour qui n'est plus le dernier (02/12/2026) : comparer à turns_.size() - 1 retirait de son message les
+    // fiches injectées et le résumé du tableau (prompt du 01/12/2026, « fait l'histogramme » : fiches absentes de l'export).
+    const int current = forTurn >= 0 ? forTurn : int(turns_.size()) - 1;
     QJsonArray out;
     for (const QJsonValue& v : messages) {
         const QJsonObject m = v.toObject();
@@ -908,7 +1003,7 @@ QJsonArray MainWindow::expandPromptMessages(const QJsonArray& messages) const
             for (const QJsonValue& c : m.value("context_turns").toArray())
                 if (c.toInt(-1) >= 0 && c.toInt() < turns_.size()) context += calcOnlyContext(turns_[c.toInt()]);
             e["content"] = m.value("role").toString() == QLatin1String("user")
-                               ? context + (k == turns_.size() - 1 ? t.modelUser : historyUser(t)) + m.value("suffix").toString()
+                               ? context + (k == current ? t.modelUser : historyUser(t)) + m.value("suffix").toString()
                                : (t.answer.trimmed() + t.toolBlocks).trimmed();
         }
         out.append(e);
@@ -925,6 +1020,20 @@ void MainWindow::relaunchTurn(int turn)
     }
     int q = turn;
     while (q > 0 && turns_[q].synthetic) --q;           // tour de suite d'un calcul : on relance la question d'origine
+    // Prompt construit par une version précédente de SeldonH (conversation rouverte) : il garde les fiches et l'aiguillage
+    // de l'époque. Sans pièce jointe, la question est analysée de nouveau, comme une question tapée (fiches actuelles, arbre
+    // de décision). Prompt réel « Açores » du 02/12/2026 : la relance renvoyait la fiche « Créer un modèle » d'avant le
+    // 16/11 et la fiche « Date — archéomagnétisme », d'où une fausse date « am » dans chaque Event.
+    if (!turns_[q].builtNow && !turns_[q].question.contains(QStringLiteral("\n\n📎"))) {
+        QString text = turns_[q].question;
+        const qsizetype k = text.indexOf(QStringLiteral("\n\n↻ "));
+        if (k >= 0) text.truncate(k);
+        if (q == turns_.size() - 1) editLastQuestion();     // dernière question : sa réponse est retirée, comme « Modifier »
+        input_->setPlainText(text.trimmed());
+        statusBar()->showMessage(tr("Question analysée de nouveau avec les fiches actuelles."), 5000);
+        sendMessage();
+        return;
+    }
     if (q == turns_.size() - 1) {                        // dernière question : nouvelle réponse à la place de l'ancienne
         Turn& t = turns_.last();
         t.answer.clear();
@@ -970,11 +1079,11 @@ void MainWindow::exportPrompt(int turn)
     if (turn < 0 || turn >= turns_.size() || turns_[turn].prompt.isEmpty()) return;
     const Turn& t = turns_[turn];
     QJsonObject full = t.prompt;
-    full["messages"] = expandPromptMessages(t.prompt.value("messages").toArray());
+    full["messages"] = expandPromptMessages(t.prompt.value("messages").toArray(), turn);
     QJsonArray suites;
     for (const QJsonValue& v : t.prompt.value("suites").toArray()) {
         QJsonObject s = v.toObject();
-        s["messages"] = expandPromptMessages(s.value("messages").toArray());
+        s["messages"] = expandPromptMessages(s.value("messages").toArray(), turn);
         suites.append(s);
     }
     if (!suites.isEmpty()) full["suites"] = suites;
@@ -1049,7 +1158,145 @@ void MainWindow::exportPrompt(int turn)
     statusBar()->showMessage(tr("Prompt exporté : %1").arg(path), 6000);
 }
 
-void MainWindow::sendMessage()
+// Aiguillage en ombre (02/12/2026) : chemin que prendrait l'arbre complet, depuis la racine, par les seuls détecteurs de
+// SeldonH (sans question au modèle de langage). Gardé dans l'export du prompt (« aiguillage_ombre ») à côté des fiches
+// réellement jointes, pour comparer sur des prompts réels avant de confier tout le routage à l'arbre. Sans effet sur la
+// réponse.
+QJsonObject MainWindow::shadowRouteFor(const QString& q, const QString& qk, const QStringList& earlierQs, int resultsFocus,
+                                      bool modelFollowUp, const QList<SkillMatch>& matches) const
+{
+    seldon::decision::Context ctx;
+    ctx.question = q;
+    ctx.keyed = qk;
+    ctx.earlier = earlierQs;
+    if (!seldon::traces::loaded().isEmpty())      ctx.state << QStringLiteral("traces");
+    if (!lastResultsName_.isEmpty())              ctx.state << QStringLiteral("resultats");
+    if (resultsFocus)                             ctx.state << QStringLiteral("question_resultats");
+    if (seldon::datatable::hasCurrent())          ctx.state << QStringLiteral("tableau");
+    if (seldon::curves::anyLoaded())              ctx.state << QStringLiteral("courbes_chronomodel");
+    if (!attachName_.isEmpty())                   ctx.state << QStringLiteral("piece_jointe");
+    if (modelFollowUp)                            ctx.state << QStringLiteral("modele_existant");
+    const seldon::decision::Walk w = seldon::decision::walk(seldon::decision::Tree::builtin(), ctx);
+    QJsonObject out = w.toJson();
+    QStringList joined;
+    for (const SkillMatch& m : matches) joined << m.skill->id;
+    QStringList missing;
+    for (const QString& f : w.leaf.skills) if (!joined.contains(f)) missing << f;
+    out.insert(QStringLiteral("fiches_jointes"), QJsonArray::fromStringList(joined));
+    if (!missing.isEmpty()) out.insert(QStringLiteral("fiches_de_l_arbre_absentes"), QJsonArray::fromStringList(missing));
+    return out;
+}
+
+// Fiches de compétences du tour (02/12/2026, sorti de sendMessage) : fiches imposées (`pinned`), fiches exclues, et nature
+// de la question qui en découle (datation sous contrainte stratigraphique, question d'aide, relation entre niveaux du
+// modèle, question sur les résultats). Lit l'état de la conversation (traces, résultats, tableau, modèle), ne modifie rien.
+MainWindow::SkillPlan MainWindow::planSkills(const QString& q, const QString& qk, const QString& earlier,
+                                             const QStringList& earlierQs, const QStringList& cited, bool modelRequest,
+                                             bool tableOnly, bool treeUsed, const QString& turnCurve) const
+{
+    static const QHash<QString, QString> dateSkill = {
+        { "c14", "14_date_c14" }, { "f14c", "15_date_f14c" }, { "tl", "16_date_tl" }, { "am", "17_date_am" },
+        { "gauss", "08_dates_autres_methodes" }, { "density", "18_date_densite" } };
+    SkillPlan plan;
+    QStringList& pinned = plan.pinned;
+    QStringList& exclude = plan.exclude;
+    if (modelRequest) pinned << QStringLiteral("03_chronomodel_creer_modele");
+    // Demande de modèle et ordre des couches donné dans la question ou plus tôt (« au-dessus », « au fond », « sous »…) :
+    // la fiche de la contrainte stratigraphique reste jointe (une US sans date n'est pas un Event, sens des contraintes).
+    if (modelRequest && attachName_.isEmpty()
+        && (MethodRunner::asksStratigraphicDating(earlier + qk)
+            || !seldon::strat::relationsFromTexts(earlierQs + QStringList{ q }).isEmpty()))
+        pinned << QStringLiteral("24_contrainte_stratigraphique");
+    // Dates reliées par la stratigraphie (« dater l'US 2 entre l'US 1 et l'US 3 ») : contrainte temporelle, la réponse
+    // passe par ChronoModel (modèle .chr proposé, puis traces) ; le calcul direct sur des dates indépendantes n'en tient pas
+    // compte (fiche 24). Traces déjà jointes : le modèle a été calculé, on lit les traces (flux habituel).
+    const bool stratDating = plan.stratDating = !modelRequest && attachName_.isEmpty() && seldon::traces::loaded().isEmpty()
+                             && MethodRunner::asksStratigraphicDating(qk);
+    if (stratDating) pinned << QStringLiteral("24_contrainte_stratigraphique") << QStringLiteral("03_chronomodel_creer_modele")
+                            << QStringLiteral("21_ordre_des_dates");
+    if (MethodRunner::isAgeDepthRequest(qk)) pinned << QStringLiteral("13_chronomodel_courbe_age_profondeur");
+    // « Laquelle est la plus ancienne ? », « combien de temps entre A et B ? », « C est-elle entre A et B ? » : la fiche
+    // des relations entre dates (probabilité d'antériorité, durée, mélange datations / traces).
+    if (!modelRequest && !stratDating && (MethodRunner::asksOrder(qk)
+                          || (MethodRunner::asksRelation(qk) && (!cited.isEmpty() || !seldon::traces::loaded().isEmpty()))))
+        pinned << QStringLiteral("21_ordre_des_dates");
+    // Courbe de ChronoModel jointe (trace des splines, carte de densité) : la fiche du calcul « curve ».
+    if (seldon::curves::anyLoaded() && !modelRequest) pinned << QStringLiteral("23_courbes_chronomodel");
+    // Tableau de datations joint ou collé : la fiche des actions sur le tableau (sélection, datation, modèle).
+    if (seldon::datatable::hasCurrent()) pinned << QStringLiteral("22_tableaux");
+    // Traces MCMC jointes dans la conversation : la fiche qui décrit le calcul « traces ».
+    if (!seldon::traces::loaded().isEmpty() && !modelRequest) pinned << QStringLiteral("20_combinaison_traces_inverse");
+    for (const QString& m : std::as_const(cited)) pinned << dateSkill.value(m);
+    // Résultats de ChronoModel : ceux joints à la question, sinon les derniers de la conversation (« fais le tableau des
+    // phases » après une première question). Question sur les phases, successions ou Events : fiche dédiée ; sinon,
+    // résultats joints : fiche de diagnostic de l'utilisateur si elle existe, sinon la fiche intégrée des logs.
+    const int resultsFocus = plan.resultsFocus = lastResultsName_.isEmpty() ? 0 : chronoresults::focusOf(qk);
+    if (resultsFocus) {
+        pinned << QStringLiteral("19_chronomodel_phases_events");
+    } else if (attachChronoResults_) {
+        bool user = false;
+        for (const Skill& s : skills_.skills()) user = user || s.id == QLatin1String("chronomodel_resultats_convergence");
+        pinned << (user ? QStringLiteral("chronomodel_resultats_convergence") : QStringLiteral("11_chronomodel_logs"));
+    }
+    // Les fiches de création de modèle (« ÉCRIS un bloc chronomodel ») ne sont jointes qu'à une demande de modèle, ou à la
+    // suite d'un modèle déjà produit (« ajoute une phase ») : leurs mots-clés (event, wiggle, .chr) les feraient venir dans
+    // un simple calcul d'Event, où elles empêchent l'appel de l'outil. Les fiches des tours passés ne sont plus dans
+    // l'historique (voir historyUser) : rien d'autre n'est exclu.
+    bool& modelFollowUp = plan.modelFollowUp;
+    for (const Turn& p : std::as_const(turns_)) { QJsonObject spec; modelFollowUp = modelFollowUp || ChrBuilder::extractSpec(p.answer, spec); }
+    // « Durée », « début », « fin » appellent aussi les fiches de lecture des résultats de ChronoModel : sans résultats
+    // joints ni question sur ChronoModel, elles n'ont pas lieu d'être (elles chassent les fiches utiles d'un petit modèle).
+    static const QRegularExpression aboutChronoModel(QStringLiteral(
+        R"(\b(?:chronomodel|phases?|events?|evenements?|mcmc|convergence|chaines?|r\^|ess|posteriori|posterior|log|logs|modeles?|model)\b)"));
+    if (lastResultsName_.isEmpty() && !attachChronoResults_ && seldon::traces::loaded().isEmpty()
+        && !aboutChronoModel.match(seldon::text::fold(qk)).hasMatch())
+        exclude << QStringLiteral("19_chronomodel_phases_events") << QStringLiteral("04_chronomodel_interpreter")
+                << QStringLiteral("chronomodel_resultats_convergence");
+    if (!modelRequest && !modelFollowUp && !stratDating)
+        exclude << QStringLiteral("03_chronomodel_creer_modele") << QStringLiteral("13_chronomodel_courbe_age_profondeur");
+    // Fiche 03 scindée (16/11/2026) : la scène des phases et le mode courbe ne viennent que si le texte en parle (prompt plus
+    // court pour un modèle d'Events simple, le cas le plus fréquent en local).
+    if (modelRequest || modelFollowUp || stratDating) {
+        // Phase citée sans négation (« ni phase », « sans phase », « aucune phase » ne comptent pas : prompt du 16/11/2026,
+        // fiche des phases jointe à « utilise la mesure attendue » à cause du « ni phase » du premier message). Questions
+        // précédentes : seulement pour une demande de modèle (une question de suivi ne reprend que la sienne).
+        static const QRegularExpression phaseWord(QStringLiteral(R"((?<!\bni )(?<!\bsans )(?<!\baucune )(?<!\bpas de )\bphases?\b)"),
+                                                  QRegularExpression::CaseInsensitiveOption);
+        if (phaseWord.match(seldon::text::fold(modelRequest ? earlier + qk : qk)).hasMatch()) pinned << QStringLiteral("27_modele_phases");
+        // Pas sur les seules grandeurs I, D, F : un modèle d'Events peut avoir des dates « am » (inclinaison, α95).
+        if (!ChrBuilder::curveComponents(turnCurve).isEmpty() || seldon::decision::requestsCurveModel(qk))
+            pinned << QStringLiteral("28_modele_courbe");
+    }
+    if (!modelRequest && !modelFollowUp && !stratDating)
+        exclude << QStringLiteral("27_modele_phases") << QStringLiteral("28_modele_courbe");
+    // Durée, ordre ou « date entre » de niveaux du modèle de la conversation (« combien de temps sépare le niveau -21 du
+    // niveau -29 ? », prompt réel du 12/11/2026) : SeldonH calcule lui-même, sur les traces jointes si elles portent ces
+    // Events, sinon sur les dates calibrées indépendamment (estimation sans la stratigraphie). Pas de nouveau modèle.
+    plan.levelRel = (!modelRequest && !tableOnly && attachName_.isEmpty() && !lastChr_.isEmpty())
+        ? MethodRunner::relationWithModelLevels(q, lastChr_, &plan.levelNames, &plan.levelPosterior) : QVector<QJsonObject>();
+    if (!plan.levelRel.isEmpty()) {
+        exclude << QStringLiteral("03_chronomodel_creer_modele") << QStringLiteral("13_chronomodel_courbe_age_profondeur")
+                << QStringLiteral("24_contrainte_stratigraphique");
+        pinned.removeAll(QStringLiteral("03_chronomodel_creer_modele"));
+        pinned.removeAll(QStringLiteral("13_chronomodel_courbe_age_profondeur"));
+        pinned.removeAll(QStringLiteral("24_contrainte_stratigraphique"));
+        pinned << QStringLiteral("21_ordre_des_dates");
+    }
+    // Question sur l'utilisation de SeldonH, sans calcul (« comment faire une datation ? ») : seulement la fiche d'aide ; la
+    // réponse donne des phrases à taper, pas de code (les fiches de calcul pousseraient le modèle à écrire un bloc).
+    const bool helpQuestion = plan.helpQuestion = !modelRequest && !stratDating && !tableOnly && attachName_.isEmpty() && !resultsFocus && MethodRunner::asksHowTo(qk)
+                              && MethodRunner::requestsFromQuestion(q).isEmpty();
+    if (helpQuestion) pinned = QStringList{ QStringLiteral("10_aide_utilisation") };
+    // Création de modèle, datation sous contrainte stratigraphique : budget 0 → seulement les fiches imposées ci-dessus
+    // (la réponse suit la fiche 24 ; d'autres fiches noyaient un petit modèle, prompt réel du 12/11/2026 : 22 800 caractères).
+    if (treeUsed) pinned << treeSkills_;                // fiches de la feuille de l'arbre atteinte
+    pinned.removeDuplicates();
+    return plan;
+}
+
+// --- Actions immédiates de sendMessage (02/12/2026) : faites par SeldonH sans modèle de langage ; vrai = tour terminé ---
+
+bool MainWindow::handleHelpCommand()
 {
     // Commande /aide : ouvre le mode d'emploi, sans modèle chargé et sans l'envoyer au modèle.
     static const QRegularExpression helpCmd(QStringLiteral(R"(^\s*/?(aide|help|mode d'emploi)\s*\??\s*$)"),
@@ -1057,72 +1304,92 @@ void MainWindow::sendMessage()
     if (helpCmd.match(input_->toPlainText()).hasMatch()) {
         input_->clear();
         showHelp();
-        return;
+        return true;
     }
-    // « relance », « recommence », « réessaie » tapé seul (prompt réel du 05/11/2026 : le modèle a recopié sa réponse précédente) :
-    // la dernière question de l'utilisateur est reposée telle quelle, analysée de nouveau par SeldonH.
-    if (!generating_) {
-        static const QRegularExpression retryCmd(QStringLiteral(R"(^\s*(relance[rz]?|recommence[rz]?|r[ée]essa(ie|ye)[rz]?|refai[st]( le calcul)?|retry|again|try again)\s*[.!]?\s*$)"),
-                                                 QRegularExpression::CaseInsensitiveOption);
-        if (retryCmd.match(input_->toPlainText()).hasMatch()) {
-            for (int k = int(turns_.size()) - 1; k >= 0; --k) {
-                if (turns_[k].synthetic || turns_[k].question.trimmed().isEmpty() || retryCmd.match(turns_[k].question).hasMatch()) continue;
-                QString prev = turns_[k].question;
-                const qsizetype clip = prev.indexOf(QStringLiteral("\n\n📎"));
-                if (clip >= 0) prev.truncate(clip);
-                input_->setPlainText(prev.trimmed());
-                break;
+    return false;
+}
+
+// « relance », « recommence », « réessaie » tapé seul (prompt réel du 05/11/2026 : le modèle a recopié sa réponse précédente) :
+// la dernière question de l'utilisateur est reposée telle quelle, analysée de nouveau par SeldonH.
+void MainWindow::applyRetryCommand()
+{
+    static const QRegularExpression retryCmd(QStringLiteral(R"(^\s*(relance[rz]?|recommence[rz]?|r[ée]essa(ie|ye)[rz]?|refai[st]( le calcul)?|retry|again|try again)\s*[.!]?\s*$)"),
+                                             QRegularExpression::CaseInsensitiveOption);
+    if (retryCmd.match(input_->toPlainText()).hasMatch()) {
+        for (int k = int(turns_.size()) - 1; k >= 0; --k) {
+            if (turns_[k].synthetic || turns_[k].question.trimmed().isEmpty() || retryCmd.match(turns_[k].question).hasMatch()) continue;
+            QString prev = turns_[k].question;
+            const qsizetype clip = prev.indexOf(QStringLiteral("\n\n📎"));
+            if (clip >= 0) prev.truncate(clip);
+            input_->setPlainText(prev.trimmed());
+            break;
+        }
+    }
+}
+
+// Calcul seul (« 2+3 », « ADtoBP(-550) », « a = 3560 ») : calculatrice locale, exacte et instantanée ; rien n'est envoyé
+// au modèle de langage, qui n'a pas besoin d'être chargé.
+bool MainWindow::handleCalculatorOnly()
+{
+    const QString q0 = input_->toPlainText().trimmed();
+    if (calc_.isCalculation(q0)) {
+        logUser(q0);
+        const QVector<Calculator::Line> lines = calc_.evaluate(q0);
+        logNotice(calcHtml(lines));
+        for (const Calculator::Line& l : lines)              // graphiques de la calculatrice (hist, courbe, nuage, boxplot)
+            if (l.ok && !l.plot.isEmpty()) { logPlot(l.plot); showFiguresPanel(); }
+        input_->clear();
+        saveCurrent();
+        return true;
+    }
+    // Calcul écrit en mots (« calcule la racine carrée de 36 ») : traduit en formule, montrée à l'utilisateur.
+    const QString w = Calculator::fromWords(q0);
+    if (!w.isEmpty() && calc_.isCalculation(w)) {
+        logUser(q0);
+        logNotice(calcHtml(calc_.evaluate(w))
+                  + tr("<p><small>↻ Compris : « %1 » → <code>%2</code></small></p>").arg(q0.toHtmlEscaped(), w.toHtmlEscaped()));
+        input_->clear();
+        return true;
+    }
+    return false;
+}
+
+// « Dessine le modèle » : scènes du .chr joint, ou du dernier modèle joint ou créé dans la conversation. Fait par
+// l'application (même sans modèle de langage chargé) ; le modèle de langage est seulement prévenu.
+bool MainWindow::handleDrawRequest(bool* drawRequested)
+{
+    const QString q0 = input_->toPlainText().trimmed();
+    const QString k0 = lexicon_.translate(q0);
+    if (ChrSceneWidget::asksForDrawing(k0) && !ChrBuilder::asksForJson(q0)) {
+        if (!attachChr_.isEmpty()) { lastChr_ = attachChr_; lastChrTitle_ = attachChrName_; rememberChrDates(attachChr_); }
+        if (!lastChr_.isEmpty()) {
+            *drawRequested = true;
+            // Seulement le dessin (ou pas de modèle de langage) : fait par l'application, sans le modèle de langage.
+            if (!modelReady_ || ChrSceneWidget::isOnlyDrawing(k0)) {
+                logUser(attachName_.isEmpty() ? q0 : q0 + "\n\n📎 " + attachName_);
+                showChrScenes(lastChr_, lastChrTitle_, true);
+                input_->clear();
+                clearAttachment();
+                saveCurrent();
+                return true;
             }
         }
     }
+    return false;
+}
 
-    // Calcul seul (« 2+3 », « ADtoBP(-550) », « a = 3560 ») : calculatrice locale, exacte et instantanée ; rien n'est envoyé
-    // au modèle de langage, qui n'a pas besoin d'être chargé.
+void MainWindow::sendMessage()
+{
+    // Question de l'aiguillage restée sans réponse : une nouvelle question tapée l'abandonne.
+    if (treePending_ && !treeDone_ && !generating_) { treePending_ = false; treeUserShown_ = false; }
+    if (handleHelpCommand()) return;                         // /aide : mode d'emploi
     if (!generating_) {
-        const QString q0 = input_->toPlainText().trimmed();
-        if (calc_.isCalculation(q0)) {
-            logUser(q0);
-            const QVector<Calculator::Line> lines = calc_.evaluate(q0);
-            logNotice(calcHtml(lines));
-            for (const Calculator::Line& l : lines)              // graphiques de la calculatrice (hist, courbe, nuage, boxplot)
-                if (l.ok && !l.plot.isEmpty()) { logPlot(l.plot); showFiguresPanel(); }
-            input_->clear();
-            saveCurrent();
-            return;
-        }
-        // Calcul écrit en mots (« calcule la racine carrée de 36 ») : traduit en formule, montrée à l'utilisateur.
-        const QString w = Calculator::fromWords(q0);
-        if (!w.isEmpty() && calc_.isCalculation(w)) {
-            logUser(q0);
-            logNotice(calcHtml(calc_.evaluate(w))
-                      + tr("<p><small>↻ Compris : « %1 » → <code>%2</code></small></p>").arg(q0.toHtmlEscaped(), w.toHtmlEscaped()));
-            input_->clear();
-            return;
-        }
+        applyRetryCommand();                                  // « relance » : la dernière question est reposée
+        if (handleCalculatorOnly()) return;                   // « 2+3 », « racine carrée de 36 » : calculatrice locale
     }
-
-    // « Dessine le modèle » : scènes du .chr joint, ou du dernier modèle joint ou créé dans la conversation. Fait par
-    // l'application (même sans modèle de langage chargé) ; le modèle de langage est seulement prévenu.
-    bool drawRequested = false;
-    if (!generating_) {
-        const QString q0 = input_->toPlainText().trimmed();
-        const QString k0 = lexicon_.translate(q0);
-        if (ChrSceneWidget::asksForDrawing(k0) && !ChrBuilder::asksForJson(q0)) {
-            if (!attachChr_.isEmpty()) { lastChr_ = attachChr_; lastChrTitle_ = attachChrName_; rememberChrDates(attachChr_); }
-            if (!lastChr_.isEmpty()) {
-                drawRequested = true;
-                // Seulement le dessin (ou pas de modèle de langage) : fait par l'application, sans le modèle de langage.
-                if (!modelReady_ || ChrSceneWidget::isOnlyDrawing(k0)) {
-                    logUser(attachName_.isEmpty() ? q0 : q0 + "\n\n📎 " + attachName_);
-                    showChrScenes(lastChr_, lastChrTitle_, true);
-                    input_->clear();
-                    clearAttachment();
-                    saveCurrent();
-                    return;
-                }
-            }
-        }
-    }
+    bool drawRequested = false;                               // « dessine le modèle » : scènes du .chr
+    if (!generating_ && handleDrawRequest(&drawRequested)) return;
+    if (!generating_ && handleGeoRequest()) return;           // « coordonnées de Bibracte » : OpenStreetMap, sans modèle
 
     if (generating_) return;
     const QString qShown = input_->toPlainText().trimmed();
@@ -1142,7 +1409,9 @@ void MainWindow::sendMessage()
         if (userScripts.isEmpty() && !qShown.isEmpty() && seldon::datatable::looksLikeTable(qShown, &ta, &tn)
             && !seldon::datatable::isChronoModelImport(qShown)) {
             QString err;
-            seldon::datatable::Table pasted = seldon::datatable::parseText(qShown.mid(ta, tn), QString(), &err);
+            // Lignes au format d'import de ChronoModel collées (« Event;Gauss;nom;… ») : tableau lu par SeldonH.
+            seldon::datatable::Table pasted = seldon::datatable::parseChronoModelCsv(qShown.mid(ta, tn), QString());
+            if (!pasted.isValid()) pasted = seldon::datatable::parseText(qShown.mid(ta, tn), QString(), &err);
             QString rest = (qShown.left(ta) + QLatin1Char('\n') + qShown.mid(ta + tn)).trimmed();
             while (rest.endsWith(QLatin1Char(':'))) { rest.chop(1); rest = rest.trimmed(); }
             // Données des programmes : le tableau tel qu'il est collé (première ligne = en-têtes), datable ou non.
@@ -1159,9 +1428,9 @@ void MainWindow::sendMessage()
                 // Pas un tableau de datations (mesures, coordonnées…) : gardé pour les programmes et la mise en forme.
                 seldon::script::setInput(in);
                 if (!layoutAsked)
-                    tableNotice = tr("<p><i>Ce tableau n'est pas un tableau de datations (%1) : aucune datation n'en est tirée. SeldonH le "
+                    tableNotice = tr("<p><i>Ce tableau n'est pas un tableau de datations%1 : aucune datation n'en est tirée. SeldonH le "
                                      "garde (%2 ligne(s), %3 colonne(s)) pour le mettre en forme, le convertir, le filtrer ou faire des "
-                                     "calculs.</i></p>").arg(err.toHtmlEscaped()).arg(in.rows.size()).arg(in.headers.size());
+                                     "calculs.</i></p>").arg(err.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(err.toHtmlEscaped())).arg(in.rows.size()).arg(in.headers.size());
                 // Long tableau : le modèle n'en reçoit que le résumé (colonnes et premières lignes), avec la consigne.
                 if (tn > 4000) {
                     q = rest.isEmpty() ? tr("(tableau collé, gardé par SeldonH)") : rest + tr("\n(tableau collé, gardé par SeldonH)");
@@ -1198,9 +1467,6 @@ void MainWindow::sendMessage()
     // Demande de création de modèle : la fiche qui décrit le format du bloc chronomodel est toujours fournie.
     // Fiches « Date — … » des méthodes citées : seuls leurs noms de champs sont montrés au modèle (pas de vocabulaires
     // concurrents). Création de modèle : fiche commune + ces fiches, et rien d'autre (prompt court, moins d'erreurs).
-    static const QHash<QString, QString> dateSkill = {
-        { "c14", "14_date_c14" }, { "f14c", "15_date_f14c" }, { "tl", "16_date_tl" }, { "am", "17_date_am" },
-        { "gauss", "08_dates_autres_methodes" }, { "density", "18_date_densite" } };
     const bool modelRequest = MethodRunner::isModelRequest(qk);
     QStringList cited = MethodRunner::datingMethodsIn(qk);
     // Questions précédentes de la conversation (« mets ces dates dans un modèle » après une question qui les donne).
@@ -1208,6 +1474,17 @@ void MainWindow::sendMessage()
     QStringList earlierQs;
     for (const Turn& p : std::as_const(turns_))
         if (!p.synthetic) { earlier += lexicon_.translate(p.question) + QLatin1Char('\n'); earlierQs << p.question; }
+    // Archéomagnétisme : lieu nommé sans coordonnées (« réduis au site de Saint-Aubin d'Angers ») : SeldonH cherche ses
+    // coordonnées (OpenStreetMap) avant de poser la question au modèle de langage, qui les recopie au lieu de les deviner.
+    if (geoDone_ && geoQuestion_ != q) { geoDone_ = false; geoContext_.clear(); geoNoticeHtml_.clear(); }   // autre question
+    if (!geoDone_ && attachName_.isEmpty()) {
+        const QStringList sites = seldon::geo::sitesNamed(q);
+        if (!sites.isEmpty()) {
+            geoInput_ = input_->toPlainText();
+            geoQuestion_ = q;
+            if (startGeoSites(sites)) return;                 // sendMessage reprend à la fin de la recherche
+        }
+    }
     // Arbre de décision : une demande de NOUVEAU modèle passe d'abord par des questions fermées (courbe ? type ?
     // stratigraphie ?) ; la réponse du modèle de langage est différée, sendMessage reprend à la fin de l'aiguillage.
     const bool treeUsed = treeDone_;
@@ -1215,7 +1492,20 @@ void MainWindow::sendMessage()
     if (!treeUsed && modelRequest && attachName_.isEmpty()) {
         bool modelBefore = false;
         for (const Turn& p : std::as_const(turns_)) { QJsonObject sp0; modelBefore = modelBefore || ChrBuilder::extractSpec(p.answer, sp0); }
-        if (!modelBefore && startTree(q, qk, earlierQs)) return;
+        // Un modèle existe déjà dans la conversation : une modification (« ajoute une phase ») ne repasse pas par l'arbre.
+        // Mais une question reposée à l'identique, ou une demande explicite de modèle en mode courbe, est un NOUVEAU modèle
+        // (prompt réel « Açores » reposé le 02/12/2026 : sans l'arbre, ni type de courbe ni retrait de la fiche « Date —
+        // archéomagnétisme », et le modèle de langage a remis une fausse date « am » dans chaque Event).
+        const bool reposted = std::any_of(earlierQs.cbegin(), earlierQs.cend(), [&](const QString& e) {
+            QString x = e;
+            for (const QString& tag : { QStringLiteral("\n\n📎 "), QStringLiteral("\n\n↻ ") }) {
+                const qsizetype k = x.indexOf(tag);
+                if (k >= 0) x.truncate(k);
+            }
+            return x.trimmed() == q.trimmed();
+        });
+        const bool newModel = !modelBefore || reposted || seldon::decision::requestsCurveModel(qk);
+        if (newModel && startTree(q, qk, earlierQs)) return;
     }
     // Méthodes non nommées : celles des questions précédentes, sinon les courantes (pas de fiche TL ou AM pour du 14C seul).
     if (modelRequest && cited.isEmpty()) cited = MethodRunner::datingMethodsIn(earlier);
@@ -1228,106 +1518,25 @@ void MainWindow::sendMessage()
         cited.removeAll(QStringLiteral("am"));
         if (cited.isEmpty()) cited = QStringList{ "c14", "gauss" };
     }
-    QStringList pinned;
-    if (modelRequest) pinned << QStringLiteral("03_chronomodel_creer_modele");
-    // Demande de modèle et ordre des couches donné dans la question ou plus tôt (« au-dessus », « au fond », « sous »…) :
-    // la fiche de la contrainte stratigraphique reste jointe (une US sans date n'est pas un Event, sens des contraintes).
-    if (modelRequest && attachName_.isEmpty()
-        && (MethodRunner::asksStratigraphicDating(earlier + qk)
-            || !seldon::strat::relationsFromTexts(earlierQs + QStringList{ q }).isEmpty()))
-        pinned << QStringLiteral("24_contrainte_stratigraphique");
-    // Dates reliées par la stratigraphie (« dater l'US 2 entre l'US 1 et l'US 3 ») : contrainte temporelle, la réponse
-    // passe par ChronoModel (modèle .chr proposé, puis traces) ; le calcul direct sur des dates indépendantes n'en tient pas
-    // compte (fiche 24). Traces déjà jointes : le modèle a été calculé, on lit les traces (flux habituel).
-    const bool stratDating = !modelRequest && attachName_.isEmpty() && seldon::traces::loaded().isEmpty()
-                             && MethodRunner::asksStratigraphicDating(qk);
-    if (stratDating) pinned << QStringLiteral("24_contrainte_stratigraphique") << QStringLiteral("03_chronomodel_creer_modele")
-                            << QStringLiteral("21_ordre_des_dates");
-    if (MethodRunner::isAgeDepthRequest(qk)) pinned << QStringLiteral("13_chronomodel_courbe_age_profondeur");
-    // « Laquelle est la plus ancienne ? », « combien de temps entre A et B ? », « C est-elle entre A et B ? » : la fiche
-    // des relations entre dates (probabilité d'antériorité, durée, mélange datations / traces).
-    if (!modelRequest && !stratDating && (MethodRunner::asksOrder(qk)
-                          || (MethodRunner::asksRelation(qk) && (!cited.isEmpty() || !seldon::traces::loaded().isEmpty()))))
-        pinned << QStringLiteral("21_ordre_des_dates");
-    // Courbe de ChronoModel jointe (trace des splines, carte de densité) : la fiche du calcul « curve ».
-    if (seldon::curves::anyLoaded() && !modelRequest) pinned << QStringLiteral("23_courbes_chronomodel");
-    // Tableau de datations joint ou collé : la fiche des actions sur le tableau (sélection, datation, modèle).
-    if (seldon::datatable::hasCurrent()) pinned << QStringLiteral("22_tableaux");
-    // Traces MCMC jointes dans la conversation : la fiche qui décrit le calcul « traces ».
-    if (!seldon::traces::loaded().isEmpty() && !modelRequest) pinned << QStringLiteral("20_combinaison_traces_inverse");
-    for (const QString& m : std::as_const(cited)) pinned << dateSkill.value(m);
-    // Résultats de ChronoModel : ceux joints à la question, sinon les derniers de la conversation (« fais le tableau des
-    // phases » après une première question). Question sur les phases, successions ou Events : fiche dédiée ; sinon,
-    // résultats joints : fiche de diagnostic de l'utilisateur si elle existe, sinon la fiche intégrée des logs.
+    // Résultats de ChronoModel joints à cette question : ils deviennent les derniers résultats de la conversation.
     if (attachChronoResults_) { lastResults_ = attachResults_; lastResultsName_ = attachResultsName_; }
     turnHasResults_ = attachChronoResults_;          // journaux joints à cette question : suites sur la convergence
-    const int resultsFocus = lastResultsName_.isEmpty() ? 0 : chronoresults::focusOf(qk);
-    if (resultsFocus) {
-        pinned << QStringLiteral("19_chronomodel_phases_events");
-    } else if (attachChronoResults_) {
-        bool user = false;
-        for (const Skill& s : skills_.skills()) user = user || s.id == QLatin1String("chronomodel_resultats_convergence");
-        pinned << (user ? QStringLiteral("chronomodel_resultats_convergence") : QStringLiteral("11_chronomodel_logs"));
-    }
-    // Les fiches de création de modèle (« ÉCRIS un bloc chronomodel ») ne sont jointes qu'à une demande de modèle, ou à la
-    // suite d'un modèle déjà produit (« ajoute une phase ») : leurs mots-clés (event, wiggle, .chr) les feraient venir dans
-    // un simple calcul d'Event, où elles empêchent l'appel de l'outil. Les fiches des tours passés ne sont plus dans
-    // l'historique (voir historyUser) : rien d'autre n'est exclu.
-    bool modelFollowUp = false;
-    for (const Turn& p : std::as_const(turns_)) { QJsonObject spec; modelFollowUp = modelFollowUp || ChrBuilder::extractSpec(p.answer, spec); }
-    QStringList exclude;
-    // « Durée », « début », « fin » appellent aussi les fiches de lecture des résultats de ChronoModel : sans résultats
-    // joints ni question sur ChronoModel, elles n'ont pas lieu d'être (elles chassent les fiches utiles d'un petit modèle).
-    static const QRegularExpression aboutChronoModel(QStringLiteral(
-        R"(\b(?:chronomodel|phases?|events?|evenements?|mcmc|convergence|chaines?|r\^|ess|posteriori|posterior|log|logs|modeles?|model)\b)"));
-    if (lastResultsName_.isEmpty() && !attachChronoResults_ && seldon::traces::loaded().isEmpty()
-        && !aboutChronoModel.match(seldon::text::fold(qk)).hasMatch())
-        exclude << QStringLiteral("19_chronomodel_phases_events") << QStringLiteral("04_chronomodel_interpreter")
-                << QStringLiteral("chronomodel_resultats_convergence");
-    if (!modelRequest && !modelFollowUp && !stratDating)
-        exclude << QStringLiteral("03_chronomodel_creer_modele") << QStringLiteral("13_chronomodel_courbe_age_profondeur");
-    // Fiche 03 scindée (16/11/2026) : la scène des phases et le mode courbe ne viennent que si le texte en parle (prompt plus
-    // court pour un modèle d'Events simple, le cas le plus fréquent en local).
-    if (modelRequest || modelFollowUp || stratDating) {
-        // Phase citée sans négation (« ni phase », « sans phase », « aucune phase » ne comptent pas : prompt du 16/11/2026,
-        // fiche des phases jointe à « utilise la mesure attendue » à cause du « ni phase » du premier message). Questions
-        // précédentes : seulement pour une demande de modèle (une question de suivi ne reprend que la sienne).
-        static const QRegularExpression phaseWord(QStringLiteral(R"((?<!\bni )(?<!\bsans )(?<!\baucune )(?<!\bpas de )\bphases?\b)"),
-                                                  QRegularExpression::CaseInsensitiveOption);
-        if (phaseWord.match(seldon::text::fold(modelRequest ? earlier + qk : qk)).hasMatch()) pinned << QStringLiteral("27_modele_phases");
-        // Pas sur les seules grandeurs I, D, F : un modèle d'Events peut avoir des dates « am » (inclinaison, α95).
-        if (!ChrBuilder::curveComponents(turnCurve).isEmpty() || seldon::decision::requestsCurveModel(qk))
-            pinned << QStringLiteral("28_modele_courbe");
-    }
-    if (!modelRequest && !modelFollowUp && !stratDating)
-        exclude << QStringLiteral("27_modele_phases") << QStringLiteral("28_modele_courbe");
-    // Durée, ordre ou « date entre » de niveaux du modèle de la conversation (« combien de temps sépare le niveau -21 du
-    // niveau -29 ? », prompt réel du 12/11/2026) : SeldonH calcule lui-même, sur les traces jointes si elles portent ces
-    // Events, sinon sur les dates calibrées indépendamment (estimation sans la stratigraphie). Pas de nouveau modèle.
-    QStringList levelNames;
-    bool levelPosterior = false;
-    const QVector<QJsonObject> levelRel = (!modelRequest && !tableOnly && attachName_.isEmpty() && !lastChr_.isEmpty())
-        ? MethodRunner::relationWithModelLevels(q, lastChr_, &levelNames, &levelPosterior) : QVector<QJsonObject>();
-    if (!levelRel.isEmpty()) {
-        exclude << QStringLiteral("03_chronomodel_creer_modele") << QStringLiteral("13_chronomodel_courbe_age_profondeur")
-                << QStringLiteral("24_contrainte_stratigraphique");
-        pinned.removeAll(QStringLiteral("03_chronomodel_creer_modele"));
-        pinned.removeAll(QStringLiteral("13_chronomodel_courbe_age_profondeur"));
-        pinned.removeAll(QStringLiteral("24_contrainte_stratigraphique"));
-        pinned << QStringLiteral("21_ordre_des_dates");
-    }
-    // Question sur l'utilisation de SeldonH, sans calcul (« comment faire une datation ? ») : seulement la fiche d'aide ; la
-    // réponse donne des phrases à taper, pas de code (les fiches de calcul pousseraient le modèle à écrire un bloc).
-    const bool helpQuestion = !modelRequest && !stratDating && !tableOnly && attachName_.isEmpty() && !resultsFocus && MethodRunner::asksHowTo(qk)
-                              && MethodRunner::requestsFromQuestion(q).isEmpty();
-    if (helpQuestion) pinned = QStringList{ QStringLiteral("10_aide_utilisation") };
-    // Création de modèle, datation sous contrainte stratigraphique : budget 0 → seulement les fiches imposées ci-dessus
-    // (la réponse suit la fiche 24 ; d'autres fiches noyaient un petit modèle, prompt réel du 12/11/2026 : 22 800 caractères).
-    if (treeUsed) pinned << treeSkills_;                // fiches de la feuille de l'arbre atteinte
-    pinned.removeDuplicates();
+    // Choix des fiches de compétences (fiches imposées, fiches exclues) et nature de la question : voir planSkills.
+    const SkillPlan plan = planSkills(q, qk, earlier, earlierQs, cited, modelRequest, tableOnly, treeUsed, turnCurve);
+    const bool stratDating = plan.stratDating;
+    const int resultsFocus = plan.resultsFocus;
+    const bool modelFollowUp = plan.modelFollowUp;
+    const bool helpQuestion = plan.helpQuestion;
+    const QStringList& levelNames = plan.levelNames;
+    const bool levelPosterior = plan.levelPosterior;
+    const QVector<QJsonObject>& levelRel = plan.levelRel;
+    const QStringList& pinned = plan.pinned;
+    const QStringList& exclude = plan.exclude;
     QStringList skillsDropped;
     const QList<SkillMatch> matches = skills_.select(qk, (modelRequest || stratDating) ? 0 : settings_.skillChars, exclude, pinned, &skillsDropped);
     const QString knowledge = SkillManager::format(matches);
+    // Aiguillage en ombre : chemin que prendrait l'arbre complet (export du prompt, sans effet sur la réponse).
+    shadowRoute_ = shadowRouteFor(q, qk, earlierQs, resultsFocus, modelFollowUp, matches);
 
     if (!turns_.isEmpty() && turns_.last().truncation) {     // nouvelle question : plus de « Continuer » sur la précédente
         turns_.last().truncation = 0;
@@ -1341,6 +1550,7 @@ void MainWindow::sendMessage()
     calcDone_.clear();
     Turn t;
     t.question = qShown;
+    t.builtNow = true;                            // prompt construit par ce SeldonH (fiches et aiguillage actuels)
     t.drewModel = drawRequested;
     t.levelEstimate = !levelRel.isEmpty();
     t.curveType = turnCurve;
@@ -1417,6 +1627,8 @@ void MainWindow::sendMessage()
             QStringList what;
             if (const double lv = MethodRunner::requestedLevel(q); lv > 0)
                 what << tr("au niveau %1 %").arg(QString::number(lv, 'g', 4));
+            if (dateformat::named(q))
+                what << tr("en %1").arg(dateformat::title(fmt));
             if (again.first().contains("tmin"))
                 what << tr("sur la période d'étude %1 → %2").arg(dateformat::format(again.first().value("tmin").toDouble(), fmt),
                                                                  dateformat::format(again.first().value("tmax").toDouble(), fmt));
@@ -1459,6 +1671,7 @@ void MainWindow::sendMessage()
     t.followUp = dating.found;       // déjà calculé par l'application : pas de nouveau calcul à relancer
 
     QString mu;
+    if (geoDone_ && !geoContext_.isEmpty()) mu += geoContext_ + "\n";
     if (dating.found)          mu += dating.promptBlock + "\n";
     if (!knowledge.isEmpty())  mu += "[Connaissances de référence]\n" + knowledge + "\n\n";
     if (treeUsed && treeParams_.contains(QStringLiteral("courbe"))) {
@@ -1518,7 +1731,14 @@ void MainWindow::sendMessage()
 
     QString shown = qShown;
     if (!attachName_.isEmpty()) shown += "\n\n📎 " + attachName_;
-    logUser(shown);
+    if (!(treeUsed && treeUserShown_)) logUser(shown);      // déjà affichée avant une question de l'aiguillage
+    treeUserShown_ = false;
+    if (geoDone_) {                                           // coordonnées cherchées pour cette question : montrées, puis oubliées
+        if (!geoNoticeHtml_.isEmpty()) logNotice(geoNoticeHtml_);
+        geoDone_ = false;
+        geoContext_.clear();
+        geoNoticeHtml_.clear();
+    }
     if (treeUsed && !treeShown_.isEmpty()) {
         logNotice(tr("<p><i>🧭 Aiguillage : %1</i></p>").arg(treeShown_.join(QStringLiteral(" › ")).toHtmlEscaped()));
         treeTraceForPrompt_ = treeTrace_;
@@ -1639,6 +1859,10 @@ void MainWindow::startGeneration()
     QJsonArray refs;
     const QVector<ChatMessage> chat = buildChat(&refs);
     if (!turns_.isEmpty()) turns_.last().prompt = promptSnapshot(refs, sp);
+    if (!turns_.isEmpty() && !shadowRoute_.isEmpty()) {               // aiguillage en ombre (export du prompt)
+        turns_.last().prompt[QStringLiteral("aiguillage_ombre")] = shadowRoute_;
+        shadowRoute_ = QJsonObject();
+    }
     if (!turns_.isEmpty() && !treeTraceForPrompt_.isEmpty()) {         // chemin de l'arbre de décision (export du prompt)
         turns_.last().prompt[QStringLiteral("aiguillage")] = treeTraceForPrompt_;
         treeTraceForPrompt_ = QJsonArray();
@@ -1893,41 +2117,17 @@ bool MainWindow::startTree(const QString& q, const QString& qk, const QStringLis
 
 QString MainWindow::treeDetector(const QString& node) const
 {
-    if (node == QLatin1String("modele_courbe") && MethodRunner::isAgeDepthRequest(treeQk_)) return QStringLiteral("oui");
-    if (node == QLatin1String("modele_courbe") && seldon::decision::requestsCurveModel(treeQuestion_)) return QStringLiteral("oui");
-    // Ordre entre des couches lu dans le texte, et aucun mot de courbe : modèle d'Events. Avec un mot de courbe
-    // (« courbe archéomagnétique », « inclinaison »…), le modèle de langage tranche (courbe et stratigraphie possibles).
-    // Aucun mot de courbe dans la conversation (ni courbe, ni grandeur, ni profondeur…) : modèle d'Events, sans demander au
-    // modèle de langage (vitesse en local : une question de moins).
-    if (node == QLatin1String("modele_courbe")) {
-        const QString all = treeEarlier_.join(QLatin1Char('\n')) + QLatin1Char('\n') + treeQuestion_;
-        if (!seldon::decision::mentionsCurve(all)) return QStringLiteral("non");
-    }
-    if (node == QLatin1String("modele_type_courbe") && MethodRunner::isAgeDepthRequest(treeQk_)) return QStringLiteral("profondeur");
-    // Grandeurs écrites (« I = 39 », « (I, D, F) », « univariée ») : type de courbe lu par SeldonH.
-    if (node == QLatin1String("modele_type_courbe")) {
-        const QString ct = seldon::decision::curveTypeFromText(treeQuestion_);
-        if (!ct.isEmpty()) return ct;
-    }
-    if (node == QLatin1String("modele_strati")) {
-        const QStringList texts = treeEarlier_ + QStringList{ treeQuestion_ };
-        if (!seldon::strat::relationsFromTexts(texts).isEmpty()) return QStringLiteral("oui");
-        // Courbe âge-profondeur : par nature une stratigraphie (Philippe, 12/11/2026 ; prompt réel « Teilleul 2 » : « chacun
-        // plus ancien que celui du dessus » lu « non » par le modèle de langage). Ordre écrit : « oui » ; sinon, dans le
-        // doute, SeldonH le demande à l'utilisateur (treeAskOrder), pas au modèle de langage.
-        const bool ageDepth = MethodRunner::isAgeDepthRequest(treeQk_)
-                              || std::any_of(treePath_.cbegin(), treePath_.cend(), [](const QPair<QString, QString>& p) {
-                                     return p.first == QLatin1String("modele_type_courbe") && p.second == QLatin1String("profondeur"); });
-        if (ageDepth) {
-            for (const QString& t : texts) if (seldon::strat::superpositionStated(t)) return QStringLiteral("oui");
-            return QStringLiteral("?");
-        }
-        // « Il n'y a ni phase ni ordre stratigraphique » : non, sans le demander au modèle de langage.
-        if (seldon::decision::deniesStratigraphy(treeQuestion_)) return QStringLiteral("non");
-    }
-    return QString();
+    // Règles de SeldonH déclarées dans l'arbre (clé « detecteurs » de arbre.json, 02/12/2026) ; les détecteurs eux-mêmes
+    // sont dans RouteDetectors.cpp. Vide : la question est posée au modèle de langage ; « ? » : à l'utilisateur.
+    const seldon::decision::Node* n = seldon::decision::Tree::builtin().node(node);
+    if (!n) return QString();
+    seldon::decision::Context ctx;
+    ctx.question = treeQuestion_;
+    ctx.keyed = treeQk_;
+    ctx.earlier = treeEarlier_;
+    ctx.path = treePath_;
+    return seldon::decision::detect(*n, ctx);
 }
-
 // Courbe âge-profondeur sans ordre des niveaux écrit : SeldonH pose lui-même la question, sans modèle de langage. Les
 // réponses cliquables recopient la question de l'utilisateur complétée dans la zone de saisie ; rien n'est envoyé.
 void MainWindow::treeAskOrder()
@@ -1977,7 +2177,7 @@ void MainWindow::treeStep()
         const QString d = treeDetector(n->id);
         if (d == QLatin1String("?")) { treeAskOrder(); return; }
         if (!d.isEmpty()) {
-            if (!treeApply(d, true)) return;                 // feuille : treeFinish déjà appelé
+            if (!treeApply(d, QStringLiteral("SeldonH"))) return;   // feuille : treeFinish déjà appelé
             continue;
         }
         // Question fermée au modèle de langage : même message système que la conversation (cache), message court.
@@ -1996,6 +2196,10 @@ void MainWindow::treeStep()
         sp.maxTokens = remoteActive() ? 1024 : 12;
         sp.enableThinking = false;
         sp.grammar = seldon::decision::grammarFor(*n).toStdString();
+        // Modèle local : chaque choix est noté (pourcentages) au lieu d'être écrit ; le distant garde la grammaire ignorée
+        // et la lecture du texte (09/12/2026).
+        if (!remoteActive())
+            for (const seldon::decision::Choice& c : n->choices) sp.choices.push_back(c.id.toStdString());
         classifying_ = true;
         classRaw_.clear();
         statsLabel_->setText(tr("Aiguillage : %1").arg(n->title));
@@ -2007,13 +2211,221 @@ void MainWindow::treeStep()
     treeFinish();
 }
 
-bool MainWindow::treeApply(const QString& cid, bool bySeldon)
+// --- Coordonnées des lieux : OpenStreetMap (Nominatim), 09/12/2026 ---
+
+// SeldonH s'identifie par l'adresse du projet (User-Agent) : aucune adresse n'est exigée (10/12/2026). Au-delà de
+// geo::kManyLookups lieux à chercher d'un coup (hors cache), par exemple pour remplir un tableau, une adresse e-mail est
+// proposée ; l'utilisateur peut ignorer, la recherche se fait quand même.
+void MainWindow::offerGeoContact(const QStringList& places)
+{
+    if (seldon::geo::contactValid(settings_.geoContact)) return;
+    const seldon::geo::Cache cache(AppSettings::dataDir() + QStringLiteral("/geocache.json"));
+    const int n = seldon::geo::uncachedCount(cache, places);
+    if (n <= seldon::geo::kManyLookups) return;
+    QInputDialog dlg(this);
+    dlg.setWindowTitle(tr("Recherche de lieux sur OpenStreetMap"));
+    dlg.setLabelText(tr("SeldonH va chercher %1 lieux avec le service Nominatim d'OpenStreetMap (Internet), à raison d'une "
+                        "recherche par seconde (environ %2 min).\n\n"
+                        "Pour un tel nombre de recherches, OpenStreetMap apprécie de pouvoir joindre l'utilisateur. Vous pouvez "
+                        "indiquer votre courriel (facultatif) : il est envoyé avec chaque recherche de lieu, et rien d'autre. "
+                        "Modifiable dans Édition > Préférences.").arg(n).arg((n * 11 + 599) / 600));
+    dlg.setTextValue(settings_.geoContact);
+    dlg.setOkButtonText(tr("Enregistrer"));
+    dlg.setCancelButtonText(tr("Ignorer"));
+    if (dlg.exec() != QDialog::Accepted) return;
+    const QString c = dlg.textValue().trimmed();
+    if (!seldon::geo::contactValid(c)) {
+        if (!c.isEmpty())
+            QMessageBox::information(this, tr("Recherche de lieux"),
+                                     tr("Adresse non reconnue (courriel ou adresse web attendu) : la recherche se fait sans."));
+        return;
+    }
+    settings_.geoContact = c;
+    settings_.save();
+}
+
+bool MainWindow::handleGeoRequest()
+{
+    const QString q0 = input_->toPlainText().trimmed();
+    if (!attachName_.isEmpty()) return false;
+    if (seldon::geo::amContext(q0)) return false;            // archéomagnétisme : lieu cherché pour le calcul (sitesNamed)
+    const QString place = seldon::geo::placeAsked(q0);
+    if (place.isEmpty()) return false;
+    logUser(q0);
+    input_->clear();
+    if (!settings_.geoEnabled) {
+        // Pas de coordonnées « de mémoire » par le modèle de langage : elles seraient inventées.
+        logNotice(tr("<p>📍 La recherche des lieux sur OpenStreetMap est désactivée (Édition > Préférences). SeldonH ne donne pas "
+                     "de coordonnées sans source : activez-la, ou cherchez « %1 » sur <a href=\"https://www.openstreetmap.org\">"
+                     "openstreetmap.org</a>.</p>").arg(place.toHtmlEscaped()));
+        saveCurrent();
+        return true;
+    }
+    offerGeoContact({ place });
+    if (!geo_) geo_ = new seldon::geo::Geocoder(this);
+    geo_->disconnect(this);
+    connect(geo_, &seldon::geo::Geocoder::finished, this, &MainWindow::onGeoFinished);
+    geo_->setCachePath(AppSettings::dataDir() + QStringLiteral("/geocache.json"));
+    geo_->setContact(settings_.geoContact);
+    geoMode_ = GeoMode::Direct;
+    geoQueries_ = QStringList{ place };
+    generating_ = true;
+    updateControls();
+    statsLabel_->setText(tr("Recherche de « %1 » sur OpenStreetMap…").arg(place));
+    geo_->lookup(geoQueries_);
+    return true;
+}
+
+bool MainWindow::startGeoSites(const QStringList& sites)
+{
+    auto missing = [&](const QString& why) {
+        QStringList l;
+        for (const QString& s : sites) l << QStringLiteral("« %1 »").arg(s);
+        geoContext_ = QStringLiteral("[Coordonnées de %1 non cherchées par SeldonH (%2). N'en invente aucune : demande-les à "
+                                     "l'utilisateur, sauf si la question les donne.]").arg(l.join(QStringLiteral(", ")), why);
+        geoNoticeHtml_.clear();
+        geoDone_ = true;
+        return false;
+    };
+    if (!settings_.geoEnabled) return missing(QStringLiteral("recherche OpenStreetMap désactivée"));
+    offerGeoContact(sites);
+    if (!geo_) geo_ = new seldon::geo::Geocoder(this);
+    geo_->disconnect(this);
+    connect(geo_, &seldon::geo::Geocoder::finished, this, &MainWindow::onGeoFinished);
+    geo_->setCachePath(AppSettings::dataDir() + QStringLiteral("/geocache.json"));
+    geo_->setContact(settings_.geoContact);
+    geoMode_ = GeoMode::Site;
+    geoQueries_ = sites;
+    generating_ = true;
+    updateControls();
+    statsLabel_->setText(tr("Recherche de %1 sur OpenStreetMap…").arg(sites.join(QStringLiteral(", "))));
+    geo_->lookup(sites);
+    return true;
+}
+
+QString MainWindow::geoHtml(const QStringList& queries, const QHash<QString, QVector<seldon::geo::Place>>& results,
+                            const QStringList& errors, bool forSite) const
+{
+    using namespace seldon::geo;
+    QString h;
+    for (const QString& q : queries) {
+        if (!results.contains(q)) continue;
+        const QVector<Place> v = distinct(results.value(q));
+        h += tr("<p><b>📍 %1</b>").arg(q.toHtmlEscaped());
+        if (v.isEmpty()) { h += tr(" : introuvable sur OpenStreetMap. Précisez la commune ou le département.</p>"); continue; }
+        if (v.size() > 1) h += tr(" — %1 lieux portent ce nom, le plus probable en premier%2")
+                                   .arg(v.size()).arg(forSite ? tr(" (SeldonH a utilisé le premier)") : QString());
+        h += QStringLiteral("</p><table cellspacing=\"0\" cellpadding=\"3\" border=\"1\"><tr><th>%1</th><th>%2</th><th>%3</th><th>%4</th><th></th></tr>")
+                 .arg(tr("Lieu"), tr("Latitude"), tr("Longitude"), tr("Degrés, minutes, secondes"));
+        for (int i = 0; i < v.size(); ++i) {
+            const Place& p = v[i];
+            const QString num = v.size() > 1 ? QStringLiteral("%1. ").arg(i + 1) : QString();   // n° de l'épingle sur la carte
+            QString use;
+            if (forSite && i > 0) {
+                const QString completed = geoInput_.trimmed() + QStringLiteral("\n") +
+                    tr("(%1 : latitude %2, longitude %3)").arg(q, decimal(p.lat), decimal(p.lon));
+                use = QStringLiteral(" · <a href=\"seldon://insert?q=%1\">%2</a>")
+                          .arg(QString::fromLatin1(QUrl::toPercentEncoding(completed)), tr("utiliser ce lieu"));
+            }
+            h += QStringLiteral("<tr><td>%1</td><td>%2</td><td>%3</td><td>%4 · %5</td><td>%6%7</td></tr>")
+                     .arg(num + p.label.toHtmlEscaped(), decimal(p.lat), decimal(p.lon), dms(p.lat, true).toHtmlEscaped(),
+                          dms(p.lon, false).toHtmlEscaped(),
+                          p.osmUrl.isEmpty() ? QString() : QStringLiteral("<a href=\"%1\">%2</a>").arg(p.osmUrl, tr("carte")), use);
+        }
+        h += QStringLiteral("</table>");
+        h += tr("<p>À copier : <code>%1, %2</code></p>").arg(decimal(v.first().lat), decimal(v.first().lon));
+    }
+    for (const QString& e : errors) h += QStringLiteral("<p>⚠ %1</p>").arg(e.toHtmlEscaped());
+    if (!h.isEmpty())
+        h += tr("<p><small>WGS 84 (EPSG:4326), degrés décimaux : latitude positive au nord, longitude positive à l'est (négative à "
+                "l'ouest). Données © les contributeurs d'<a href=\"https://www.openstreetmap.org/copyright\">OpenStreetMap</a> "
+                "(ODbL), service Nominatim ; résultats gardés sur cet ordinateur. Vérifiez le lieu sur la carte.</small></p>");
+    if (forSite && !h.isEmpty())
+        h += tr("<p><small>Pour un autre lieu ou des coordonnées précises du site, écrivez-les dans la question "
+                "(« latitude 47.47, longitude -0.55 ») : SeldonH ne cherche alors plus le lieu.</small></p>");
+    return h;
+}
+
+void MainWindow::onGeoFinished(const QHash<QString, QVector<seldon::geo::Place>>& results, const QStringList& errors)
+{
+    using namespace seldon::geo;
+    const GeoMode mode = geoMode_;
+    geoMode_ = GeoMode::None;
+    generating_ = false;
+    updateControls();
+    if (mode == GeoMode::Direct) {
+        QString h = geoHtml(geoQueries_, results, errors, false);
+        if (h.isEmpty()) h = tr("<p>📍 Aucun résultat.</p>");
+        logNotice(h);
+        statsLabel_->setText(tr("Coordonnées : OpenStreetMap."));
+        saveCurrent();
+        // Carte statique des lieux trouvés (épingles numérotées comme dans la fiche), dans le panneau des graphiques.
+        const QString q = geoQueries_.value(0);
+        const QVector<Place> found = distinct(results.value(q));
+        if (!found.isEmpty()) {
+            if (!map_) {
+                map_ = new StaticMap(this);
+                map_->setCacheDir(AppSettings::dataDir() + QStringLiteral("/tuiles_osm"));
+                connect(map_, &StaticMap::finished, this, [this](const QImage& img, const QString& err) {
+                    if (convId_ != mapConv_) return;          // conversation changée entre-temps
+                    if (!img.isNull()) {
+                        QByteArray png;
+                        QBuffer buf(&png);
+                        buf.open(QIODevice::WriteOnly);
+                        img.save(&buf, "PNG");
+                        if (logPlot(ImageFigure::toJson(png, false, mapTitle_))) showFiguresPanel();
+                    }
+                    if (!err.isEmpty()) logNotice(QStringLiteral("<p><small>🗺 %1</small></p>").arg(err.toHtmlEscaped()));
+                    saveCurrent();
+                });
+            }
+            mapConv_ = convId_;
+            mapTitle_ = tr("Carte : %1").arg(q);
+            map_->render(found, settings_.geoContact);
+        }
+        return;
+    }
+    if (mode != GeoMode::Site) return;
+    // Pour le modèle de langage : le premier lieu de chaque nom (le plus probable selon Nominatim) ; absent ou introuvable :
+    // consigne de ne rien inventer.
+    QString ctx = QStringLiteral("[Coordonnées trouvées par SeldonH sur OpenStreetMap (WGS 84, degrés décimaux ; latitude positive "
+                                 "au nord, longitude positive à l'est, négative à l'ouest). Recopie-les telles quelles dans les "
+                                 "calculs (latSite, lonSite, ou latRef, lonRef si ce lieu est la référence) ; n'en invente aucune autre.\n");
+    for (const QString& q : std::as_const(geoQueries_)) {
+        const QVector<Place> v = distinct(results.value(q));
+        if (!results.contains(q))
+            ctx += QStringLiteral("- « %1 » : non trouvé (pas de réponse d'OpenStreetMap) : demande ses coordonnées à l'utilisateur.\n").arg(q);
+        else if (v.isEmpty())
+            ctx += QStringLiteral("- « %1 » : introuvable : demande ses coordonnées à l'utilisateur.\n").arg(q);
+        else {
+            ctx += QStringLiteral("- « %1 » : latitude %2, longitude %3 (%4)").arg(q, decimal(v.first().lat), decimal(v.first().lon), v.first().label);
+            if (v.size() > 1) ctx += QStringLiteral(" ; d'autres lieux portent ce nom : signale-le en une phrase");
+            ctx += QStringLiteral(".\n");
+        }
+    }
+    ctx += QStringLiteral("]");
+    geoContext_ = ctx;
+    geoNoticeHtml_ = geoHtml(geoQueries_, results, errors, true);
+    geoDone_ = true;
+    input_->setPlainText(geoInput_);
+    // Après la fin de l'appel en cours : lieux tous en cache, finished() arrive pendant sendMessage lui-même.
+    generating_ = true;
+    QTimer::singleShot(0, this, [this]() { generating_ = false; sendMessage(); });
+}
+
+bool MainWindow::treeApply(const QString& cid, const QString& by, double prob)
 {
     const seldon::decision::Node* n = seldon::decision::Tree::builtin().node(treeNode_);
     const seldon::decision::Choice* c = n ? n->choice(cid) : nullptr;
     if (!c) { treeFinish(); return false; }
-    treeShown_ << QStringLiteral("%1 : %2%3").arg(n->title, c->id, bySeldon ? tr(" (lu par SeldonH)") : QString());
-    treeTrace_.append(QJsonObject{ { "noeud", n->id }, { "choix", c->id }, { "par", bySeldon ? "SeldonH" : "modele" } });
+    QString how;
+    if (by == QLatin1String("SeldonH")) how = tr(" (lu par SeldonH)");
+    else if (by == QLatin1String("utilisateur")) how = tr(" (choisi par vous)");
+    else if (prob >= 0) how = tr(" (modèle, %1 %)").arg(qRound(100 * prob));
+    treeShown_ << QStringLiteral("%1 : %2%3").arg(n->title, c->id, how);
+    QJsonObject step{ { "noeud", n->id }, { "choix", c->id }, { "par", by } };
+    if (prob >= 0) step.insert(QStringLiteral("probabilite"), std::round(prob * 1000) / 1000);
+    treeTrace_.append(step);
     treePath_.append({ n->id, c->id });
     if (!c->isLeaf()) { treeNode_ = c->next; return true; }
     treeFinish();                                             // feuille : treeFinish cumule tout le chemin
@@ -2032,7 +2444,63 @@ void MainWindow::onClassified(const GenStats& st, bool failed)
         treeFinish();
         return;
     }
-    if (treeApply(cid, false)) treeStep();
+    // Modèle local : pourcentage de chaque choix (notation, 09/12/2026), gardé dans l'export du prompt. Sous le seuil de
+    // doute (Préférences), la question est posée à l'utilisateur.
+    double prob = -1;
+    if (!failed && n && st.choiceProbs.size() == static_cast<size_t>(n->choices.size())) {
+        QJsonObject pc;
+        for (int i = 0; i < n->choices.size(); ++i) {
+            pc.insert(n->choices[i].id, std::round(st.choiceProbs[static_cast<size_t>(i)] * 1000) / 1000);
+            if (n->choices[i].id == cid) prob = st.choiceProbs[static_cast<size_t>(i)];
+        }
+        treeTrace_.append(QJsonObject{ { "noeud", n->id }, { "pourcentages", pc }, { "seuil_de_doute", settings_.treeDoubt / 100.0 },
+                                       { "duree_ms", qRound(st.genMs) } });
+        if (seldon::decision::inDoubt(*n, st.choiceProbs, settings_.treeDoubt)) { treeAskChoice(st.choiceProbs); return; }
+    }
+    if (treeApply(cid, QStringLiteral("modele"), prob)) treeStep();
+}
+
+// Le modèle de langage hésite (choix le plus probable sous le seuil de doute) : SeldonH pose la question du nœud à
+// l'utilisateur, choix rangés du plus probable au moins probable, avec leurs pourcentages (09/12/2026). Un clic reprend
+// l'aiguillage là où il s'est arrêté (treeChosen) ; une nouvelle question tapée l'abandonne.
+void MainWindow::treeAskChoice(const std::vector<double>& probs)
+{
+    const seldon::decision::Node* n = seldon::decision::Tree::builtin().node(treeNode_);
+    if (!n || probs.size() != static_cast<size_t>(n->choices.size())) { treeFinish(); return; }
+    classifying_ = false;
+    generating_ = false;
+    treePending_ = true;
+    if (!treeUserShown_) { logUser(treeInput_.trimmed()); treeUserShown_ = true; }
+    QString items;
+    for (int i : seldon::decision::byProbability(probs)) {
+        const seldon::decision::Choice& c = n->choices[i];
+        const QUrl url(QStringLiteral("seldon://tree?n=%1&c=%2").arg(n->id, c.id));
+        items += QStringLiteral("<li><a href=\"%1\">%2</a> <small>(%3 %)</small></li>")
+                     .arg(url.toString(QUrl::FullyEncoded), c.label.toHtmlEscaped()).arg(qRound(100 * probs[static_cast<size_t>(i)]));
+    }
+    QString done;
+    if (treeShown_.size() > 1) done = tr("<p><small>Déjà choisi : %1</small></p>").arg(treeShown_.mid(1).join(QStringLiteral(" › ")).toHtmlEscaped());
+    logNotice(tr("<p><b>🧭 %1 ?</b> Le modèle de langage hésite sur ce point de votre demande : je préfère vous le demander.</p>"
+                 "%2<p>%3</p><ul>%4</ul>"
+                 "<p><i>Cliquez sur la bonne réponse : la construction du modèle reprend. Vous pouvez aussi reformuler votre "
+                 "question.</i></p>").arg(n->title.toHtmlEscaped(), done, n->question.toHtmlEscaped(), items));
+    input_->clear();
+    updateControls();
+    statsLabel_->setText(tr("Aiguillage : votre réponse est attendue (%1).").arg(n->title));
+    saveCurrent();
+}
+
+void MainWindow::treeChosen(const QString& node, const QString& choice)
+{
+    const seldon::decision::Node* n = seldon::decision::Tree::builtin().node(treeNode_);
+    if (!treePending_ || generating_ || node != treeNode_ || !n || !n->choice(choice)) {
+        statusBar()->showMessage(tr("Cette question n'est plus en attente : posez de nouveau votre demande."), 6000);
+        return;
+    }
+    treePending_ = false;
+    generating_ = true;
+    updateControls();
+    if (treeApply(choice, QStringLiteral("utilisateur"))) treeStep();
 }
 
 void MainWindow::treeFinish(bool abort)
@@ -2133,6 +2601,16 @@ bool MainWindow::runRequestedCalculations()
 
 void MainWindow::stopGeneration()
 {
+    if (geo_ && geo_->busy()) {                               // recherche d'un lieu : rien n'est envoyé
+        geo_->abort();
+        const GeoMode mode = geoMode_;
+        geoMode_ = GeoMode::None;
+        generating_ = false;
+        if (mode == GeoMode::Site) input_->setPlainText(geoInput_);   // la question n'est pas perdue
+        updateControls();
+        statsLabel_->setText(tr("Recherche du lieu arrêtée : rien n'a été envoyé."));
+        return;
+    }
     if (remoteActive()) { if (remote_) remote_->stop(); return; }
     if (engine_) engine_->stop();
 }
@@ -2502,7 +2980,17 @@ void MainWindow::onFinished(const GenStats& st)
 {
     if (classifying_) { onClassified(st, false); return; }
     if (measuring_) { onMeasured(st, false); return; }
-    if (reporting_) { finishReport(st.stoppedByUser ? tr("rédaction arrêtée") : QString()); return; }
+    if (reporting_) {
+        // Synthèse coupée par la limite de tokens ou un flux interrompu : signalée dans le rapport (02/12/2026 ; avant,
+        // la synthèse s'arrêtait au milieu d'un mot sans avertissement).
+        QString note;
+        if (st.stoppedByUser) note = tr("rédaction arrêtée");
+        else if (st.truncation == GenStats::TokenLimit) note = tr("limite de %1 tokens atteinte").arg(st.tokenLimit);
+        else if (st.truncation == GenStats::ContextFull) note = tr("contexte du modèle plein");
+        else if (st.truncation == GenStats::StreamCut) note = tr("réponse du serveur interrompue");
+        finishReport(note);
+        return;
+    }
     generating_ = false;
     if (!turns_.isEmpty()) {
         Turn& t = turns_.last();
@@ -2751,6 +3239,8 @@ void MainWindow::newConversation()
 void MainWindow::resetConversation(bool clearFigures)
 {
     turns_.clear();
+    treePending_ = treeUserShown_ = false;          // question d'aiguillage en attente : abandonnée
+    geoDone_ = false; geoContext_.clear(); geoNoticeHtml_.clear();
     calcRounds_ = maxCalcRounds_ = 1;             // boucle d'agent : rien en cours
     stepsShown_ = false;
     calcDone_.clear();
@@ -2760,6 +3250,7 @@ void MainWindow::resetConversation(bool clearFigures)
     chatFigures_.clear();
     convId_.clear();
     convCreated_ = QDateTime();
+    convCustomTitle_.clear();
     lastChr_ = QJsonObject();
     chrDates_.clear();
     lastChrTitle_.clear();
@@ -2904,7 +3395,13 @@ void MainWindow::attachOne(const QString& f)
         seldon::datatable::Table t = seldon::datatable::fromGrid(sh.rows, QFileInfo(f).fileName(), &err, sh.lineNumbers);
         t.sheet = sh.name;
         t.notes += sh.notes;
-        if (!seldon::datatable::isChronoModelImport(asText) && t.isValid() && t.datable() > 0) {
+        // Feuille au format d'import de ChronoModel (« Event | Gauss | nom | … ») : lue comme tableau.
+        seldon::datatable::Table cm = seldon::datatable::chronoModelCsvFromGrid(sh.rows, QFileInfo(f).fileName(), nullptr, sh.lineNumbers);
+        if (cm.isValid()) {
+            cm.sheet = sh.name;
+            cm.notes += sh.notes;
+            useTable(cm);
+        } else if (!seldon::datatable::isChronoModelImport(asText) && t.isValid() && t.datable() > 0) {
             useTable(t);
         } else {
             text = asText.left(8000);
@@ -2999,7 +3496,13 @@ void MainWindow::attachOne(const QString& f)
         // Export des chaînes MCMC de ChronoModel (Chain_all_Events.csv…) : SeldonH garde les tirages pour les calculs a
         // posteriori (durées, dates entre deux Events) ; le modèle ne reçoit que la liste des colonnes.
         const QString plain = QString::fromUtf8(data);
-        if (!seldon::traces::looksLike(plain) && !seldon::datatable::isChronoModelImport(plain)) {
+        // Fichier au format d'import CSV de ChronoModel (« Event;Gauss;nom;… », ou sans colonne Event) : lu par SeldonH comme
+        // tableau, toutes les lignes, sans troncature (cas du 08/12/2026 : joint en texte, coupé à 8000 caractères).
+        seldon::datatable::Table cm;
+        if (!seldon::traces::looksLike(plain)) cm = seldon::datatable::parseChronoModelCsv(plain, QFileInfo(f).fileName());
+        if (cm.isValid()) {
+            useTable(cm);
+        } else if (!seldon::traces::looksLike(plain) && !seldon::datatable::isChronoModelImport(plain)) {
             seldon::datatable::Table t = seldon::datatable::parseText(plain, QFileInfo(f).fileName());
             if (t.isValid() && t.datable() > 0) useTable(t);
             else if (seldon::datatable::looksLikeTable(plain))      // autres données : gardées pour les programmes
@@ -3074,6 +3577,7 @@ void MainWindow::onLink(const QUrl& url)
     else if (action == "open-models") openModelsFolder();
     else if (action == "help") showHelp();
     else if (action == "insert") insertExample(QUrlQuery(url).queryItemValue(QStringLiteral("q"), QUrl::FullyDecoded));
+    else if (action == "tree") treeChosen(QUrlQuery(url).queryItemValue(QStringLiteral("n")), QUrlQuery(url).queryItemValue(QStringLiteral("c")));
     else if (action == "chr") saveChrFromTurn(idx);
     else if (action == "continue") continueAnswer(idx);
     else if (action == "relaunch") relaunchTurn(idx);
@@ -3184,16 +3688,26 @@ void MainWindow::saveTableCsv(const QUrl& url)
     const QByteArray csv = QByteArray::fromBase64(QUrlQuery(url).queryItemValue(QStringLiteral("data")).toLatin1(),
                                                   QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
     if (csv.isEmpty()) return;
-    const QString path = QFileDialog::getSaveFileName(this, tr("Enregistrer les lignes extraites"),
-                                                      QDir::homePath() + QStringLiteral("/extraction.csv"), tr("Tableau CSV (*.csv)"));
+    // Fichier d'import de ChronoModel (« name=import_chronomodel.csv&bom=0 ») : UTF-8 sans BOM, fins de ligne LF, comme
+    // ChronoModel les attend ; sinon BOM UTF-8 (Excel lit alors correctement les accents).
+    const QUrlQuery qu(url);
+    QString name = QFileInfo(qu.queryItemValue(QStringLiteral("name"))).fileName();
+    if (name.isEmpty() || !name.endsWith(QLatin1String(".csv"), Qt::CaseInsensitive)) name = QStringLiteral("extraction.csv");
+    const bool bom = qu.queryItemValue(QStringLiteral("bom")) != QLatin1String("0");
+    const bool chrono = name.startsWith(QLatin1String("import_chronomodel"));
+    const QString path = QFileDialog::getSaveFileName(this, chrono ? tr("Enregistrer le fichier d'import pour ChronoModel")
+                                                                   : tr("Enregistrer les lignes extraites"),
+                                                      QDir::homePath() + QLatin1Char('/') + name, tr("Tableau CSV (*.csv)"));
     if (path.isEmpty()) return;
     QFile f(path);
-    // BOM UTF-8 : Excel lit alors correctement les accents ; séparateur « ; » (Excel et LibreOffice en français).
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate) || f.write("\xEF\xBB\xBF") < 0 || f.write(csv) < 0) {
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate) || (bom && f.write("\xEF\xBB\xBF") < 0) || f.write(csv) < 0) {
         QMessageBox::warning(this, tr("Enregistrement"), f.errorString());
         return;
     }
-    logNotice(tr("Lignes enregistrées : <code>%1</code>.").arg(QDir::toNativeSeparators(path).toHtmlEscaped()));
+    logNotice(chrono ? tr("Fichier d'import pour ChronoModel enregistré : <code>%1</code>. Dans ChronoModel : Import CSV, puis glisser les "
+                          "lignes sur la scène des Events (séparateur et décimale identiques dans les préférences).")
+                           .arg(QDir::toNativeSeparators(path).toHtmlEscaped())
+                     : tr("Lignes enregistrées : <code>%1</code>.").arg(QDir::toNativeSeparators(path).toHtmlEscaped()));
 }
 
 void MainWindow::applyPlotBlocks(const QString& answer)
@@ -3441,6 +3955,7 @@ void MainWindow::saveCurrent()
     if (!c.hasContent()) return;
     for (const StoredTurn& s : std::as_const(c.turns))
         if (!s.synthetic) { c.title = Conversation::makeTitle(s.question); break; }
+    if (!convCustomTitle_.isEmpty()) { c.title = convCustomTitle_; c.customTitle = true; }
     QString err;
     if (!store_.save(c, &err)) {
         statusBar()->showMessage(tr("Historique : conversation non enregistrée (%1)").arg(err), 8000);
@@ -3488,6 +4003,7 @@ void MainWindow::openConversation(const QString& id)
 
     convId_ = c.id;
     convCreated_ = c.created;
+    convCustomTitle_ = c.customTitle ? c.title : QString();
     for (const StoredTurn& s : std::as_const(c.turns)) {
         Turn t;
         t.question = s.question; t.modelUser = s.modelUser; t.answer = s.answer; t.toolBlocks = s.toolBlocks; t.prompt = s.prompt;
@@ -3656,7 +4172,7 @@ void MainWindow::saveReport()
     chat.append(ChatMessage{ "user", reportPrompt_.toStdString() });
     SamplingParams sp;
     sp.temperature = 0.3f;
-    sp.maxTokens = remoteActive() ? 1500 : 700;
+    sp.maxTokens = remoteActive() ? 4000 : std::clamp(settings_.nCtx / 4, 700, 1200);      // synthèse de 200 à 400 mots, avec de la marge (modèles bavards)
     sp.enableThinking = false;
     reporting_ = true;
     reportRaw_.clear();
@@ -3679,9 +4195,9 @@ void MainWindow::finishReport(const QString& note)
         if (summary.isEmpty()) {
             report_.summaryNote = note.isEmpty() ? tr("réponse vide du modèle") : note;
         } else {
-            report_.summary = summary;
+            report_.summary = note.isEmpty() ? summary : seldon::report::trimToLastSentence(summary);
             report_.summaryModel = modelLabel();
-            report_.unsourced = seldon::provenance::unsourcedNumbers(summary, seldon::provenance::NumberPool(reportPrompt_));
+            report_.unsourced = seldon::provenance::unsourcedNumbers(report_.summary, seldon::provenance::NumberPool(reportPrompt_));
             if (!note.isEmpty()) report_.summary += tr("\n\n*(%1 : synthèse incomplète)*").arg(note);
         }
     } else {

@@ -65,6 +65,10 @@ public:
     static QString subdir(const QString& methodId);
     // Fichier d'où vient une courbe (chemin, ou « :/… » pour une courbe intégrée) ; vide si inconnue.
     static QString sourceOf(const QString& methodId, const QString& name);
+    // Nom canonique d'une courbe (08/12/2026) : minuscules, sans extension (.ref, .14c, .csv), et pour l'archéomagnétisme
+    // avec le suffixe de la composante s'il manque (« GAL2002sph2014 » + 'I' → « gal2002sph2014_i », « EurW_2017.ref » +
+    // 'F' → « eurw_2017_f »). Nom inconnu : rendu en minuscules sans extension (le calcul dira qu'il est introuvable).
+    static QString canonical(const QString& methodId, const QString& name, QChar component = QChar());
     // Nom d'une courbe connue de la méthode écrit dans un texte (minuscules, sans accents), en mot entier ; le plus
     // long l'emporte (« intcal98_fix » plutôt que « intcal98 »). `pos` reçoit sa position. Vide si aucun.
     static QString findNamed(const QString& methodId, const QString& foldedText, int* pos = nullptr);

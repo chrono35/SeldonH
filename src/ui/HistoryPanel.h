@@ -75,6 +75,7 @@ public:
 signals:
     void openRequested(const QString& id);
     void deleteRequested(const QString& id);
+    void renameRequested(const QString& id);        // menu contextuel « Renommer… » ou F2
     void deleteAllRequested();
 
 private:

@@ -26,6 +26,9 @@ SOURCES += \
     src/core/Provenance.cpp \
     src/core/Stratigraphy.cpp \
     src/core/DecisionTree.cpp \
+    src/core/RouteDetectors.cpp \
+    src/core/Geocoder.cpp \
+    src/core/StaticMap.cpp \
     src/core/Report.cpp \
     src/core/Calculator.cpp \
     src/core/ScriptRunner.cpp \
@@ -65,6 +68,9 @@ HEADERS += \
     src/core/Provenance.h \
     src/core/Stratigraphy.h \
     src/core/DecisionTree.h \
+    src/core/RouteDetectors.h \
+    src/core/Geocoder.h \
+    src/core/StaticMap.h \
     src/core/Report.h \
     src/core/Calculator.h \
     src/core/ScriptRunner.h \

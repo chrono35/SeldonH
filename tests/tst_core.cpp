@@ -66,6 +66,9 @@ SPDX-License-Identifier: GPL-3.0-or-later
 #include "../src/core/Provenance.h"
 #include "../src/core/Stratigraphy.h"
 #include "../src/core/DecisionTree.h"
+#include "../src/core/Geocoder.h"
+#include "../src/core/StaticMap.h"
+#include "../src/core/RouteDetectors.h"
 #include "../src/core/ScriptRunner.h"
 #include "../src/core/RRunner.h"
 #include "../src/core/Report.h"
@@ -2006,6 +2009,17 @@ private slots:
             QVERIFY(ids("trace la courbe de densité").contains("07_tracer_courbes"));
             QVERIFY(ids("affiche les courbes").contains("07_tracer_courbes"));       // « courbe » en début de « courbes »
         }
+        // mots-clés courts (≤ 3 lettres) : mot entier exact (02/12/2026 : « 14c », « hpd », « ess », « us » ne trouvaient jamais leur fiche)
+        QVERIFY2(ids("Date 14C de 3500 ± 30").contains("14_date_c14"), qPrintable(ids("Date 14C de 3500 ± 30").join(",")));
+        QVERIFY(ids("Que vaut l'ESS ?").contains("11_chronomodel_logs"));
+        QVERIFY(ids("je veux dater l'US 3").contains("24_contrainte_stratigraphique"));
+        QVERIFY(ids("datation TL").contains("16_date_tl"));
+        QVERIFY(!ids("Les ESSAIS de bus").contains("11_chronomodel_logs"));      // pas dans un mot plus long
+        QVERIFY(!ids("à la fin").contains("19_chronomodel_phases_events"));      // « fin » seul n'appelle plus la fiche des phases
+        QVERIFY(!ids("trace la courbe de densité").contains("20_combinaison_traces_inverse"));   // « trace » : tracer, pas traces MCMC
+        // fiche d'identité allégée (02/12/2026) : règles spécialisées dans leurs fiches
+        QVERIFY(m.alwaysText().size() < 6500);
+        QVERIFY(ids("donne le résultat en cal BP").contains("01_conventions_datation"));
         // budget respecté
         int total = 0;
         for (auto& x : m.select("modèle chronomodel phase événement contrainte interpréter hpd 14c", 2500)) total += x.skill->body.size();
@@ -2526,6 +2540,19 @@ private slots:
             QVERIFY(std::abs(one("ReducVADM(50; 43.6; 48.85)") - one("VADMtoF(VADM(50; 43.6); 48.85)")) < 1e-9);
             QVERIFY(err("VADM(50; 95)").contains("hors de"));
         }
+        // Site de référence omis : Paris, 48.856614° N, 2.3522219° E (Philippe, 08/12/2026), dit dans le détail.
+        {
+            QVERIFY(std::abs(one("ReducGAD(65; 43.6)") - one("ReducGAD(65; 43.6; 48.856614)")) < 1e-12);
+            QVERIFY(std::abs(one("ReducVADM(50; 43.6)") - one("ReducVADM(50; 43.6; 48.856614)")) < 1e-12);
+            const auto v4 = c.evaluate("ReducVGP(43.6; 1.4; 10; 62)");
+            const auto v6 = c.evaluate("ReducVGP(43.6; 1.4; 10; 62; 48.856614; 2.3522219)");
+            QVERIFY(v4[0].ok && v6[0].ok);
+            QVERIFY(std::abs(v4[0].value - v6[0].value) < 1e-12 && std::abs(v4[0].parts[1].second - v6[0].parts[1].second) < 1e-12);
+            QVERIFY2(v4[0].details.contains(QStringLiteral("Paris")), qPrintable(v4[0].details));
+            QVERIFY(!v6[0].details.contains(QStringLiteral("Paris")));
+            QVERIFY(c.evaluate("ReducGAD(65; 43.6)")[0].details.contains(QStringLiteral("Paris")));
+            QVERIFY(err("ReducVGP(43.6; 1.4; 10; 62; 48.85)").contains(QStringLiteral("4 arguments")));
+        }
         // incertitudes : premier ordre, erreurs indépendantes
         auto ve = [&](const QString& t) { const auto l = c.evaluate(t); return l.isEmpty() || !l.last().ok ? qMakePair(std::nan(""), std::nan(""))
                                                                                                      : qMakePair(l.last().value, l.last().uncertainty); };
@@ -2857,7 +2884,7 @@ private slots:
         // processus I = 1 ; le nom de courbe reçoit le suffixe .ref, sans doubler
         const QJsonObject am2 = evs[1].toObject()["dates"].toArray()[0].toObject()["data"].toObject();
         QCOMPARE(am2["process_type"].toInt(), 1);
-        QCOMPARE(am2["refI_curve"].toString(), QString("Gal2002sph2014_i.ref"));
+        QCOMPARE(am2["refI_curve"].toString(), QString("gal2002sph2014_i.ref"));          // en minuscules, comme ChronoModel (08/12/2026)
         // sans courbe : valeurs observées dans les projets sans courbe
         const QJsonObject cv = r.chr["curve"].toObject();
         QCOMPARE(cv["process_type"].toInt(), 78);
@@ -3251,7 +3278,11 @@ private slots:
         QVERIFY(c.promptBlock.contains("Courbe de référence : IntCal20 (intégrée)"));
         QVERIFY(c.promptBlock.contains("Rappelle dans ta réponse la ou les courbes"));
         const RunOutcome m = MethodRunner::analyzeQuestion("date en am vectoriel IF; inclinaison=63,95 alpha95=1,83 intensité=56,89 erreur=0.74");
-        QVERIFY2(m.noticeHtml.contains("Courbes de référence : I : GAL2002sph2014_I (intégrée) ; F : GwH2013uni_F (intégrée)"), qPrintable(m.noticeHtml));
+        QVERIFY2(m.noticeHtml.contains("Courbes de référence : I : GAL2002sph2014_I (intégrée) ; F : EurW_2017_F (intégrée)"), qPrintable(m.noticeHtml));
+        // Intensité seule, sans courbe nommée : EurW_2017 (Paris) par défaut ; GwH2013 et Bulgarie si nommées.
+        QCOMPARE(MethodRunner::requestsFromQuestion("archéomagnétisme : intensité 52 +- 3 µT").value(0).value("curve_f").toString(), QString("eurw_2017_f"));
+        QCOMPARE(MethodRunner::requestsFromQuestion("archéomagnétisme en Bulgarie : intensité 52 +- 3 µT").value(0).value("curve_f").toString(), QString("bulgaria_f"));
+        QCOMPARE(MethodRunner::requestsFromQuestion("archéomagnétisme : intensité 52 +- 3 µT, courbe gwh2013uni_f").value(0).value("curve_f").toString(), QString("gwh2013uni_f"));
         const RunOutcome f = MethodRunner::run({ QJsonObject{ { "method", "f14c" }, { "f14c", 1.2 }, { "error", 0.01 } } });
         QVERIFY2(f.noticeHtml.contains("bomb21NHZ1 (intégrée)"), qPrintable(f.noticeHtml));
         const RunOutcome g = MethodRunner::run({ QJsonObject{ { "method", "gauss" }, { "age", 1200 }, { "error", 50 } } });
@@ -3261,11 +3292,53 @@ private slots:
         QVERIFY2(e.noticeHtml.contains("Courbes de référence : IntCal20 (intégrée) ; IntCal13 (intégrée)"), qPrintable(e.noticeHtml.left(600)));
     }
 
+    // Noms de courbes (08/12/2026, Philippe : « le modèle demandait la courbe écrite en minuscule et SeldonH ne la voyait
+    // pas quand majuscule ») : casse, extension (.ref, .14c) et, pour l'archéomagnétisme, suffixe de composante (_i, _d,
+    // _f) indifférents ; le .chr reçoit toujours le nom en minuscules, comme ChronoModel le stocke.
+    void curveNameVariants()
+    {
+        using namespace seldon;
+        const MethodRegistry& reg = MethodRegistry::instance();
+        for (const char* f : { "eurw_2017_f", "EurW_2017_F", "EURW_2017_F", "EurW_2017_F.ref", "eurw_2017_f.REF", "EurW_2017", "eurw_2017" }) {
+            const QJsonObject rq{ { "method", "am" }, { "process", "IF" }, { "inc", 64 }, { "alpha95", 2 }, { "field", 57 }, { "error_f", 1.5 },
+                                  { "curve_i", "GAL2002sph2014" }, { "curve_f", f } };
+            const MethodResult r = reg.compute(rq);
+            QVERIFY2(r.ok, qPrintable(QStringLiteral("%1 : %2").arg(f, r.error)));
+            const RunOutcome o = MethodRunner::run({ rq });
+            QVERIFY2(o.noticeHtml.contains("F : EurW_2017_F (intégrée)") && o.noticeHtml.contains("I : GAL2002sph2014_I (intégrée)"),
+                     qPrintable(QStringLiteral("%1 : %2").arg(f, o.noticeHtml.left(500))));
+        }
+        for (const char* c : { "IntCal20", "INTCAL20", "intcal20.14c", "IntCal20.14C" }) {
+            const MethodResult r = reg.compute(QJsonObject{ { "method", "c14" }, { "age", 2500 }, { "error", 30 }, { "curve", c } });
+            QVERIFY2(r.ok, qPrintable(QStringLiteral("%1 : %2").arg(c, r.error)));
+        }
+        QVERIFY(reg.compute(QJsonObject{ { "method", "f14c" }, { "f14c", 1.2 }, { "error", 0.01 }, { "curve", "Bomb21NHZ1" } }).ok);
+        for (const char* f : { "EurW_2017_F", "EurW_2017_F.ref" }) {
+            const InverseResult iv = seldon::inverseCalibration(QJsonObject{ { "type", "am" }, { "t", 1500 }, { "component", "F" }, { "curve", f } });
+            QVERIFY2(iv.ok, qPrintable(QStringLiteral("%1 : %2").arg(f, iv.error)));
+        }
+        // .chr : nom en minuscules avec « .ref », composante ajoutée, pas d'avertissement « inconnue ».
+        for (const char* f : { "EurW_2017_F", "EurW_2017", "eurw_2017_f.ref" }) {
+            const QJsonObject spec{ { "name", "am" }, { "events", QJsonArray{ QJsonObject{ { "name", "Four" }, { "dates", QJsonArray{
+                QJsonObject{ { "type", "am" }, { "name", "AM1" }, { "process", "IF" }, { "inc", 64 }, { "alpha95", 2 }, { "field", 57 },
+                             { "error_f", 1.5 }, { "curve_i", "GAL2002sph2014_I" }, { "curve_f", f } } } } } } } };
+            const ChrResult cr = ChrBuilder::build(spec);
+            QVERIFY2(cr.ok, qPrintable(cr.errors.join("; ")));
+            const QJsonObject dd = cr.chr.value("events").toArray()[0].toObject().value("dates").toArray()[0].toObject().value("data").toObject();
+            QCOMPARE(dd.value("refF_curve").toString(), QString("eurw_2017_f.ref"));
+            QCOMPARE(dd.value("refI_curve").toString(), QString("gal2002sph2014_i.ref"));
+            QVERIFY2(!cr.warnings.join(' ').contains(QStringLiteral("inconnue")), qPrintable(cr.warnings.join('\n')));
+        }
+        // Question : nom écrit avec des majuscules.
+        QCOMPARE(MethodRunner::requestsFromQuestion("archéomagnétisme : intensité 52 +- 3 µT, courbe EurW_2017_F").value(0).value("curve_f").toString(),
+                 QString("eurw_2017_f"));
+    }
+
     // Courbes nommées dans la question : utilisées au lieu des courbes par défaut.
     void namedCurvesInQuestion()
     {
         using namespace seldon;
-        // la question de l'utilisateur : I et F nommées (eurw_2017_f vient de ChronoModel : absente ici, le calcul le dit)
+        // la question de l'utilisateur : I et F nommées (eurw_2017_f, de ChronoModel, intégrée depuis le 08/12/2026)
         const auto v = MethodRegistry::instance().parse("date en am vectoriel IF; inclinaison=63,95 alpha95=1,83\n"
                                                         "intensité=56,89 erreur sur l'intensité=0,74\n"
                                                         "avec la courbe pour l'inclinaison gal2002sph2014_i\npour l'intensité eurw_2017_f");
@@ -3273,8 +3346,12 @@ private slots:
         QCOMPARE(v[0]["curve_i"].toString(), QString("gal2002sph2014_i"));
         QCOMPARE(v[0]["curve_f"].toString(), QString("eurw_2017_f"));
         QCOMPARE(v[0]["error_f"].toDouble(), 0.74);
-        const MethodResult miss = MethodRegistry::instance().compute(v[0]);
-        QVERIFY(!miss.ok && miss.error.contains("eurw_2017_f"));
+        QVERIFY(MethodRegistry::instance().compute(v[0]).ok);
+        // courbe absente : le calcul le dit
+        QJsonObject absent = v[0];
+        absent["curve_f"] = QStringLiteral("absente_f");
+        const MethodResult miss = MethodRegistry::instance().compute(absent);
+        QVERIFY(!miss.ok && miss.error.contains("absente_f"));
         // courbe intégrée nommée
         const auto b = MethodRegistry::instance().parse("inclinaison 65 alpha95 1, intensité 50 erreur 1, courbe pour l'intensité bulgaria_f");
         QCOMPARE(b[0]["curve_f"].toString(), QString("bulgaria_f"));
@@ -3334,6 +3411,19 @@ private slots:
                                                                        DateFormat::CalBP);
         QCOMPARE(bp[0]["tmin"].toDouble(), -1550.0);
         QCOMPARE(bp[0]["tmax"].toDouble(), -1050.0);
+        // « refait les graphes en Age BP » (prompt réel du 03/12/2026) : autre échelle de temps seulement -> la datation
+        // précédente est refaite, mêmes mesures, graphiques en âge cal BP (axe inversé)
+        QVERIFY(dateformat::named("refait les graphes en Age BP"));
+        QCOMPARE(dateformat::detect("refait les graphes en Age BP", DateFormat::BcAd), DateFormat::CalBP);
+        QCOMPARE(dateformat::detect("refais les courbes en ka", DateFormat::BcAd), DateFormat::Ka);
+        QVERIFY(!dateformat::named("date tous les événements"));
+        const QVector<QJsonObject> c14 = MethodRunner::requestsFromQuestion("C14 3000 ± 30 BP");
+        const QVector<QJsonObject> inBp = MethodRunner::followUpRequests("refait les graphes en Age BP", c14);
+        QCOMPARE(inBp.size(), 1);
+        QVERIFY(!inBp[0].contains("level") && !inBp[0].contains("tmin"));
+        const RunOutcome rbp = MethodRunner::run(inBp, dateformat::detect("refait les graphes en Age BP", DateFormat::BcAd));
+        QVERIFY(rbp.plot["xreverse"].toBool());
+        QVERIFY(MethodRunner::followUpRequests("que représente l'âge cal BP ?", c14).isEmpty());   // simple question : pas de relance
         // clé de l'outil
         const auto t = tools::execute("calibrer_radiocarbone", R"({"age":3000,"error":30,"tmin":-1500,"tmax":-1000})", DateFormat::BcAd);
         QVERIFY(t.executed && t.content.contains("période d'étude"));
@@ -4028,7 +4118,7 @@ private slots:
         QVERIFY(std::abs(mi - std::exp(-199.0 / 8033.0)) < 1e-9);
 
         for (const QString& n : CurveStore::names("am")) QVERIFY2(CurveStore::get("am", n, CurveFormat::Simple), qPrintable(n));
-        QVERIFY(CurveStore::names("am").size() == 6);
+        QVERIFY(CurveStore::names("am").size() == 7);              // dont EurW_2017_F (08/12/2026)
     }
 
     void hpdAndStatsOnGaussian()
@@ -5179,6 +5269,10 @@ private slots:
         // le budget par défaut, les deux.
         QVERIFY(picks(QString::fromUtf8("Peux-tu calibrer une date C14 et donner les HPD ?"), "09_outils_calcul", AppSettings().skillChars));
         QVERIFY(picks(QString::fromUtf8("quelle est la racine carrée de 2,37 et pourquoi ?"), "25_calculatrice", kMinBudget));
+        // Fiche 09 scindée (08/12/2026) : une date (09) / plusieurs dates : événement, durée, intervalle (31).
+        QVERIFY(picks(QString::fromUtf8("calibre une date C14 de 2500 BP avec un décalage"), "09_outils_calcul", kMinBudget));
+        QVERIFY(picks(QString::fromUtf8("fais un événement MCMC avec ces trois dates, sans recuit"), "31_calcul_plusieurs_dates", kMinBudget));
+        QVERIFY(picks(QString::fromUtf8("quelle durée entre ces deux dates, et laquelle est la plus ancienne ?"), "31_calcul_plusieurs_dates", AppSettings().skillChars));
         QVERIFY(picks(QString::fromUtf8("crée un fichier de densité avec une loi log-normale"), "26_creer_densite", kMinBudget));
         QVERIFY(picks(QString::fromUtf8("crée un fichier de densité avec une loi log-Student-t en âges BP"), "26_creer_densite", kMinBudget));
         // Fiche pertinente écartée faute de place : signalée.
@@ -7095,6 +7189,162 @@ private slots:
         dt::clear();
     }
 
+    // Format d'import CSV de ChronoModel (08/12/2026) : lu comme tableau (toutes les lignes), réécrit par SeldonH
+    // (Event ; méthode ; nom ; valeurs), jamais recopié par le modèle de langage.
+    void chronoModelCsvImportExport()
+    {
+        namespace dt = seldon::datatable;
+        // 1. Fichier réel fort.70_2000.csv : sans colonne Event, gaussiennes sans colonne « mode » (« 0,1,0 »), 250 lignes.
+        QString fort;
+        for (int i = 1; i <= 250; ++i)
+            fort += QStringLiteral("GAUSS,Sample%1,%2,%3,0,1,0\n").arg(i).arg(1000 + i + 0.53, 0, 'f', 2).arg(i % 7 == 0 ? 1.0 : 22.56, 0, 'f', 2);
+        QString err;
+        const dt::Table ft = dt::parseChronoModelCsv(fort, QStringLiteral("fort.70_2000.csv"), &err);
+        QVERIFY2(ft.isValid(), qPrintable(err));
+        QVERIFY(ft.chronoModelCsv);
+        QCOMPARE(ft.csvSeparator, QChar(','));
+        QCOMPARE(ft.csvDecimal, QChar('.'));
+        QCOMPARE(ft.cells.size(), 250);
+        QCOMPARE(ft.datable(), 250);
+        QCOMPARE(ft.requests[0].value("mode").toString(), QString("none"));
+        QCOMPARE(ft.requests[0].value("age").toDouble(), 1001.53);
+        QCOMPARE(ft.requests[0].value("name").toString(), QString("Sample1"));
+        const QString notes = ft.notes.join('\n');
+        QVERIFY2(notes.contains(QStringLiteral("sans colonne Event")) && notes.contains(QStringLiteral("sans colonne « mode »")), qPrintable(notes));
+        QVERIFY(dt::digest(ft, 4000).contains(QStringLiteral("Remarque de lecture")));
+        QVERIFY(!dt::digest(ft, 4000).contains(QStringLiteral("sans fusion")));
+
+        const dt::ChronoCsv fc = dt::toChronoModelCsv(ft, dt::select(ft, {}).rows, QStringLiteral("Event1"));
+        QCOMPARE(fc.lines, 250);
+        QCOMPARE(fc.events, 1);
+        QVERIFY(fc.skipped.isEmpty());
+        QStringList fl = fc.text.split('\n', Qt::SkipEmptyParts);
+        QCOMPARE(fl.size(), 251);                                    // commentaire + 250 lignes
+        QVERIFY(fl[0].startsWith('#'));
+        QCOMPARE(fl[1], QStringLiteral("Event1,Gauss,Sample1,1001.53,22.56,none"));
+        QCOMPARE(fl[7], QStringLiteral("Event1,Gauss,Sample7,1007.53,1,none"));
+        // Relu : le format de ChronoModel, sans remarque.
+        const dt::Table back = dt::parseChronoModelCsv(fc.text, QStringLiteral("import_chronomodel.csv"));
+        QCOMPARE(back.datable(), 250);
+        QCOMPARE(back.cells[0].value(0), QStringLiteral("Event1"));
+        for (const QString& n : back.notes) QVERIFY2(!n.startsWith(QChar(0x26A0)), qPrintable(n));
+        // Sans Event donné : un Event par ligne, nommé d'après la date ; séparateur « ; » demandé → décimale « , ».
+        const dt::ChronoCsv fs = dt::toChronoModelCsv(ft, { 0, 1 }, QString(), QString(), QStringLiteral(";"));
+        QCOMPARE(fs.text.split('\n', Qt::SkipEmptyParts).value(1), QStringLiteral("Sample1;Gauss;Sample1;1001,53;22,56;none"));
+        QCOMPARE(fs.events, 2);
+
+        // 2. Exemple de la documentation de ChronoModel (EventsScene::decodeDataDrop) : « ; », décimale « , », Title,
+        //    Structure, en-têtes commentés sur plusieurs lignes, AM, borne.
+        const QString doc = QString::fromUtf8(
+            "Title; Toy\n//1;2;3;4;5;6;7;8;9;10\nStructure;Event 1;\n"
+            "// Event name;Dating method;dating name/code;Age;error;calibration curve;Reservoir R;delta R;\"wiggle matching\n"
+            "\"\"fixed\"\"\n\"\"range\"\"\n\"\"gaussian\"\"\";wiggle value 1;Wiggle value 2;;;;X_Inc_Depth;Err X;Y_Declinaison;Err Y;Z_Field;Err Z;\n"
+            "Event name 1;14C;14C_Ly_5212;1370;50;intcal20.14c;0;0;none;;;;;;74;5;50;-10;2;;\n"
+            "Event name 2;14C;14C_Ly_5212;1370;50;intcal20.14c;0;0;gaussian;30;5;;;;;;;;;;\n"
+            "Event name 3;TL/OSL;TL-CLER-202a;987;120;1990;;;;;;;;;220;3;;;;;\n"
+            "Event name 6;AM;kiln A;inclination;65;0;0;2,5;FranceInc;;;;;;;;;;;;\n"
+            "Event name 9;GAUSS;date 1;1000;50;none;;;;;;;;;;;;;;;\n"
+            "Event name 11;GAUSS;date 1;1000;50;ReferenceCurveName;;;;;;;;;;;;;;;\n"
+            "Event name 12;GAUSS;date 2;1000;50;equation;0,01;-1;-1000;fixed;20;;;;;;;;;;\n"
+            "Event name 13;GAUSS;date 3;1000;50;none;fixed;20;;;;;;;;;;;;;\n"
+            "Event name 14;UNIF;date archéo ;300;500;;;;;;;;;;;;;;;;\n"
+            "// Bound\nBound name;Bound;1800;;;;;;;;;;;;0;2;0;0;0;0\n");
+        const dt::Table dct = dt::parseChronoModelCsv(doc, QStringLiteral("doc.csv"), &err);
+        QVERIFY2(dct.isValid(), qPrintable(err));
+        QCOMPARE(dct.csvSeparator, QChar(';'));
+        QCOMPARE(dct.csvDecimal, QChar(','));
+        QCOMPARE(dct.cells.size(), 10);
+        QCOMPARE(dct.datable(), 8);                                  // AM et borne : gardées, non datables
+        QCOMPARE(dct.requests[0].value("curve").toString(), QString("intcal20"));
+        QCOMPARE(dct.requests[1].value("wiggle").toObject().value("type").toString(), QString("gaussian"));
+        QCOMPARE(dct.requests[2].value("ref_year").toDouble(), 1990.0);
+        QVERIFY(dct.requests[3].isEmpty() && dct.problems[3].contains(QStringLiteral("AM")));
+        QCOMPARE(dct.requests[5].value("mode").toString(), QString("curve"));
+        QCOMPARE(dct.requests[5].value("curve").toString(), QString("ReferenceCurveName"));
+        QCOMPARE(dct.requests[6].value("mode").toString(), QString("eq"));
+        QCOMPARE(dct.requests[6].value("a").toDouble(), 0.01);
+        QVERIFY(!dct.requests[6].contains("wiggle"));                // lu sur « a » par ChronoModel : ignoré
+        QCOMPARE(dct.requests[7].value("wiggle").toObject().value("value").toDouble(), 20.0);
+        QCOMPARE(dct.requests[8].value("min").toDouble(), 300.0);
+        QVERIFY(dct.problems[9].contains(QStringLiteral("borne")));
+        QVERIFY(dct.notes.join(' ').contains(QStringLiteral("colonnes de courbe")));
+        QVERIFY(dct.notes.join(' ').contains(QStringLiteral("décalage")));
+        const dt::ChronoCsv dc = dt::toChronoModelCsv(dct, dt::select(dct, {}).rows);
+        QCOMPARE(dc.lines, 8);
+        QCOMPARE(dc.skipped.size(), 2);
+        const QStringList dl = dc.text.split('\n', Qt::SkipEmptyParts);
+        QVERIFY2(dl.contains(QStringLiteral("Event name 1;14C;14C_Ly_5212;1370;50;intcal20.14c;0;0")), qPrintable(dc.text));
+        QVERIFY(dl.contains(QStringLiteral("Event name 2;14C;14C_Ly_5212;1370;50;intcal20.14c;0;0;gaussian;30;5")));
+        QVERIFY(dl.contains(QStringLiteral("Event name 3;TL/OSL;TL-CLER-202a;987;120;1990")));
+        QVERIFY(dl.contains(QStringLiteral("Event name 11;Gauss;date 1;1000;50;ReferenceCurveName")));
+        QVERIFY(dl.contains(QStringLiteral("Event name 12;Gauss;date 2;1000;50;equation;0,01;-1;-1000")));
+        QVERIFY(dl.contains(QStringLiteral("Event name 13;Gauss;date 3;1000;50;none;fixed;20")));
+        QVERIFY(dl.contains(QStringLiteral("Event name 14;Unif;date archéo;300;500")));
+        // Relu : mêmes datations.
+        const dt::Table dback = dt::parseChronoModelCsv(dc.text, QStringLiteral("x.csv"));
+        QCOMPARE(dback.datable(), 8);
+        QCOMPARE(dback.requests[1].value("wiggle").toObject(), dct.requests[1].value("wiggle").toObject());
+        QCOMPARE(dback.requests[5].value("a").toDouble(), 0.01);         // ligne AM non exportée : Event name 12 en 6e
+
+        // 3. Tableau ordinaire (en-tête) et ancien tableau âge-profondeur : pas ce format.
+        QVERIFY(!dt::parseChronoModelCsv(QStringLiteral("Nom;Méthode;Âge;Erreur\nLy-1;14C;2500;30\nLy-2;14C;2470;35\n"), {}).isValid());
+        QVERIFY(dt::parseText(QStringLiteral("Nom;Méthode;Âge;Erreur\nLy-1;14C;2500;30\nLy-2;14C;2470;35\n"), {}).isValid());
+        const QString old = QStringLiteral("Title;base0.chr\nmethod;dating name/code;param a;param b;param c;Depth;Err depth;\n"
+                                           "14C;LY;1080;70;intcal20.14c;77;2;\nUnif;surface;1980;2000;;102;1;\n");
+        QVERIFY(!dt::parseChronoModelCsv(old, {}).isValid());
+        QVERIFY(dt::isChronoModelImport(old));
+        QVERIFY(!dt::isChronoModelImport(QStringLiteral("#Event name;method;dating name/code;method param a\nE;Gauss;d;1000;50;none\n")));
+        QVERIFY(dt::parseChronoModelCsv(QStringLiteral("#Event name;method;dating name/code;method param a\nE;Gauss;d;1000;50;none\n"), {}).isValid());
+
+        // 4. Tableau ordinaire → fichier de ChronoModel, un Event par US.
+        const dt::Table ot = dt::parseText(QStringLiteral("Nom\tMéthode\tÂge\tErreur\tUS\nLy-1\t14C\t2500\t30\t12\nLy-2\t14C\t2470\t35\t12\n"
+                                                          "TL-1\tTL\t2600\t90\t10\nG-1\tgauss\t-550,5\t25\t14\n"), QStringLiteral("t.csv"));
+        const dt::ChronoCsv oc = dt::toChronoModelCsv(ot, dt::select(ot, {}).rows, QString(), QStringLiteral("US"));
+        QCOMPARE(oc.lines, 3);
+        QCOMPARE(oc.events, 2);
+        QCOMPARE(oc.skipped.size(), 1);                              // TL sans année de mesure
+        QVERIFY2(oc.text.contains(QStringLiteral("\nUS 12;14C;Ly-2;2470;35;intcal20.14c;0;0\n")), qPrintable(oc.text));
+        QVERIFY(oc.text.contains(QStringLiteral("\nUS 14;Gauss;G-1;-550,5;25;none\n")));
+
+        // 5. Action « chronomodel_csv » du tableau courant : fiche, lien d'enregistrement sans BOM, consigne sans densité.
+        dt::setCurrent(ft);
+        const RunOutcome rc = MethodRunner::run({ QJsonObject{ { "method", "table" }, { "action", "chronomodel_csv" }, { "event", "Event1" } } });
+        QVERIFY(rc.found);
+        QVERIFY2(rc.noticeHtml.contains(QStringLiteral("seldon://tablecsv?data=")) && rc.noticeHtml.contains(QStringLiteral("name=import_chronomodel.csv")),
+                 qPrintable(rc.noticeHtml.left(600)));
+        QVERIFY(rc.noticeHtml.contains(QStringLiteral("250 ligne(s)")));
+        QVERIFY(rc.promptBlock.contains(QStringLiteral("Ne recopie pas les lignes")));
+        QVERIFY(!rc.promptBlock.contains(QStringLiteral("présente ces résultats")));
+        QVERIFY(rc.plot.isEmpty());
+        // Échec sans tableau : pas de consigne sur des densités, interdiction de recopier.
+        dt::clear();
+        const RunOutcome nt = MethodRunner::run({ QJsonObject{ { "method", "table" }, { "action", "model" } } });
+        QVERIFY(nt.promptBlock.contains(QStringLiteral("aucun tableau")));
+        QVERIFY(nt.promptBlock.contains(QStringLiteral("Ne recopie jamais")));
+        QVERIFY(!nt.promptBlock.contains(QStringLiteral("présente ces résultats")));
+
+        // 6. Demande directe, sans modèle de langage.
+        dt::setCurrent(ft);
+        QJsonObject q = dt::requestFromQuestion(QStringLiteral("transforme le tableau en tableau inserable par csv dans ChronoModel"));
+        QCOMPARE(q.value("action").toString(), QString("chronomodel_csv"));
+        q = dt::requestFromQuestion(QStringLiteral("fais un fichier CSV pour ChronoModel avec toutes les dates dans un seul Event, séparateur point-virgule"));
+        QCOMPARE(q.value("event").toString(), QString("Event1"));
+        QCOMPARE(q.value("separator").toString(), QString(";"));
+        QVERIFY(dt::requestFromQuestion(QStringLiteral("exporte en CSV pour ChronoModel sauf Sample3")).isEmpty());
+        dt::clear();
+
+        // 7. Gaussienne par équation jusqu'au .chr.
+        const QJsonObject spec{ { "name", "eq" }, { "events", QJsonArray{ QJsonObject{ { "name", "E" }, { "dates", QJsonArray{
+            QJsonObject{ { "type", "gauss" }, { "name", "d" }, { "age", 1000 }, { "error", 50 }, { "mode", "eq" }, { "a", 0 }, { "b", 2 }, { "c", 0 } } } } } } } };
+        const ChrResult cr = ChrBuilder::build(spec);
+        QVERIFY2(cr.ok, qPrintable(cr.errors.join("; ")));
+        const QJsonObject dd = cr.chr.value("events").toArray()[0].toObject().value("dates").toArray()[0].toObject().value("data").toObject();
+        QCOMPARE(dd.value("mode").toString(), QString("eq"));
+        QCOMPARE(dd.value("b").toDouble(), 2.0);
+        QVERIFY(!ChrBuilder::build(QJsonObject{ { "name", "x" }, { "events", QJsonArray{ QJsonObject{ { "name", "E" }, { "dates", QJsonArray{
+            QJsonObject{ { "type", "gauss" }, { "age", 1000 }, { "error", 50 }, { "mode", "eq" }, { "a", 0 }, { "b", 0 }, { "c", 3 } } } } } } } }).ok);
+    }
+
     // Classeurs : feuilles d'un .xlsx et d'un .ods, ligne de titre, cellules vides, textes partagés et en ligne.
     void spreadsheetReading()
     {
@@ -7646,6 +7896,37 @@ private slots:
         QVERIFY(!prompt.contains("Demander un commentaire") && prompt.size() <= 6000);
         QVERIFY(report::promptFor(r, 800).size() <= 800);
 
+        // Longue conversation (02/12/2026) : la fin du déroulé (dernières questions) reste dans le prompt, ce sont les
+        // étapes anciennes qui sont raccourcies ; synthèse coupée ramenée à sa dernière phrase ; LaTeX rendu.
+        {
+            QVector<DisplayItem> longDisplay;
+            for (int i = 1; i <= 26; ++i) {
+                DisplayItem q; q.kind = DisplayItem::User; q.text = QStringLiteral("Question longue %1").arg(i);
+                DisplayItem f; f.kind = DisplayItem::Notice; f.text = QStringLiteral("<p>HPD 95 % : %1</p>").arg(i) + QString("<p>81.11</p>").repeated(40);
+                DisplayItem c; c.kind = DisplayItem::Assistant; c.text = QStringLiteral("Réponse %1. ").arg(i) + QString("Commentaire. ").repeated(150);
+                longDisplay << q << f << c;
+            }
+            const report::Report lr = report::collect(longDisplay, QStringList());
+            const QString lp = report::promptFor(lr, 12000);
+            QVERIFY(lp.size() <= 12000);
+            QVERIFY2(lp.contains("Question longue 26") && lp.contains("Réponse 26.") && lp.contains("la dernière est la question 26"), qPrintable(lp.right(400)));
+            QVERIFY(lp.contains("Question longue 1\n"));                         // question ancienne gardée, même résumée
+        }
+        QCOMPARE(report::trimToLastSentence("Les densités sont multimodales. Un second jeu a été fourni, mais aucune da"),
+                 QString("Les densités sont multimodales."));
+        {
+            report::Report lx = r;
+            lx.summary = "**Données** : I = $57,81^\\circ$, F = $98\\ \\mu\\text{T}$.";
+            const QString lt = report::toPlainText(lx);
+            QVERIFY2(lt.contains("57,81°") && !lt.contains("\\circ") && !lt.contains("$"), qPrintable(lt));
+        }
+        {
+            DisplayItem q; q.kind = DisplayItem::User; q.text = "Quelle dynastie ?";
+            DisplayItem c; c.kind = DisplayItem::Assistant; c.text = "Les **Capétiens**.";
+            const QString lt = report::toPlainText(report::collect({ q, c }, QStringList()));
+            QVERIFY2(lt.contains("Réponse de l'assistant (commentaire") && lt.contains("Les Capétiens."), qPrintable(lt));
+        }
+
         // Synthèse : blocs de code retirés ; un nombre absent du prompt est signalé, une valeur recopiée passe.
         const QString summary = report::cleanSummary("**Résultats** : HPD -754 à -410.\n```calcul\n{\"method\":\"c14\"}\n```\nDurée 137 ans.");
         QVERIFY(!summary.contains("```") && !summary.contains("method"));
@@ -7807,6 +8088,283 @@ private slots:
         QCOMPARE(mg.value("events").toArray().at(0).toObject().value("sZ_sF").toDouble(), 4.9);
         QVERIFY(!mg.value("events").toArray().at(1).toObject().contains("X_Inc_Depth"));     // 57,0 n'est pas dans le texte
         QVERIFY(mn.join(" ").contains(QStringLiteral("refusées")));
+    }
+
+    // Détecteurs déclarés dans l'arbre (02/12/2026) : noms connus, choix existants, mêmes réponses que l'ancien
+    // MainWindow::treeDetector, et aiguillage en ombre depuis la racine.
+    void decisionDetectors()
+    {
+        using namespace seldon::decision;
+        registerBuiltinDetectors();
+        const Tree& t = Tree::builtin();
+        const QStringList pb = validateDetectors(t);
+        QVERIFY2(pb.isEmpty(), qPrintable(pb.join("\n")));
+        // chaque nœud a au moins une règle
+        for (const QString& id : t.nodeIds()) QVERIFY2(!t.node(id)->rules.isEmpty(), qPrintable(id));
+        // règles défectueuses détectées
+        {
+            Tree bad;
+            QVERIFY(bad.load(R"({"racine":"a","noeuds":{"a":{"question":"?","detecteurs":[{"si":"inconnu","choix":"x"},{"si":"toujours","choix":"z"},{"valeur":"nimporte"},{"choix":"x"}],
+                "choix":[{"id":"x","feuille":{"action":"libre"}},{"id":"y","feuille":{"action":"libre"}}]}}})"));
+            QCOMPARE(validateDetectors(bad).size(), 4);
+        }
+        auto ask = [&](const QString& node, const QString& q, const QVector<QPair<QString, QString>>& path = {}) {
+            Context c; c.question = q; c.keyed = q; c.path = path;
+            return detect(*t.node(node), c);
+        };
+        // branche « construire un modèle » : comportement de l'ancien treeDetector
+        QCOMPARE(ask("modele_courbe", QString::fromUtf8("Fais un modèle ChronoModel avec trois dates 14C : 3000 ± 30, 3100 ± 30, 3200 ± 25")), QString("non"));
+        QCOMPARE(ask("modele_courbe", QString::fromUtf8("Fais-moi un modèle en mode courbe vectorielle")), QString("oui"));
+        QCOMPARE(ask("modele_type_courbe", QString::fromUtf8("Courbe avec I = 39, D = 2, F = 55 pour chaque Event")), QString("inc_dec_int"));
+        QCOMPARE(ask("modele_strati", QString::fromUtf8("L'US 1 est au-dessus de l'US 2")), QString("oui"));
+        QCOMPARE(ask("modele_strati", QString::fromUtf8("Il n'y a ni phase ni ordre stratigraphique")), QString("non"));
+        QCOMPARE(ask("modele_strati", QString::fromUtf8("trois niveaux datés"), { { "modele_type_courbe", "profondeur" } }), QString("?"));
+        // prompt réel « Açores » (02/12/2026) : tout le chemin du modèle est lu par SeldonH, sans question au modèle de langage
+        {
+            QFile f(QFINDTESTDATA("data/acores_idf.txt"));
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            Context c; c.question = QString::fromUtf8(f.readAll());
+            seldon::Lexicon lx; lx.reload();
+            c.keyed = lx.translate(c.question);
+            c.path = { { "intention", "modele" } };
+            const Walk w = walk(t, c, "modele_courbe");
+            QVERIFY2(w.stoppedAt.isEmpty(), qPrintable(QJsonDocument(w.toJson()).toJson()));
+            QCOMPARE(w.leaf.params.value("courbe").toString(), QString("vector"));
+            QVERIFY(w.leaf.skills.contains("28_modele_courbe") && w.leaf.skills.contains("06_archeomagnetisme"));
+            QVERIFY(!w.leaf.skills.contains("17_date_am") && !w.leaf.skills.contains("24_contrainte_stratigraphique"));
+            QVERIFY(requestsCurveModel(c.keyed));                // le modèle est NOUVEAU même si la conversation en a déjà un
+        }
+        // aiguillage en ombre depuis la racine
+        auto route = [&](const QString& q, const QSet<QString>& state = {}) {
+            Context c; c.question = q; c.keyed = q; c.state = state;
+            return walk(t, c);
+        };
+        {
+            const Walk w = route(QString::fromUtf8("Calibre 3500 ± 30 BP"));
+            QVERIFY2(w.stoppedAt.isEmpty() && w.leaf.tools.contains("calibrer_radiocarbone"), qPrintable(QJsonDocument(w.toJson()).toJson()));
+        }
+        {
+            const Walk w = route(QString::fromUtf8("Laquelle est la plus ancienne : 3500 ± 30 BP ou 3600 ± 30 BP ?"), { "traces" });
+            QVERIFY2(!w.path.isEmpty() && w.path.first().second == "relation", qPrintable(QJsonDocument(w.toJson()).toJson()));
+            QVERIFY(w.leaf.tools.contains("analyser_traces"));
+        }
+        {
+            const Walk w = route(QString::fromUtf8("Fais un modèle ChronoModel. L'US 1 est au-dessus de l'US 2. US 1 : 14C 3000 ± 30 ; US 2 : 14C 3100 ± 30."));
+            QVERIFY2(w.stoppedAt.isEmpty() && w.leaf.action == "modele" && w.leaf.skills.contains("24_contrainte_stratigraphique"),
+                     qPrintable(QJsonDocument(w.toJson()).toJson()));
+        }
+        {
+            const Walk w = route(QStringLiteral("Bonjour"));
+            QCOMPARE(w.stoppedAt, t.root());                     // rien de sûr : le modèle de langage trancherait
+            QVERIFY(w.path.isEmpty());
+        }
+    }
+
+    void geocoding()
+    {
+        // Coordonnées d'un lieu par OpenStreetMap (09/12/2026) : détection des demandes, réponse Nominatim, cache.
+        using namespace seldon::geo;
+        QCOMPARE(placeAsked(QStringLiteral("Donne-moi les coordonnées de Bibracte")), QStringLiteral("Bibracte"));
+        QCOMPARE(placeAsked(QStringLiteral("coordonnées GPS du Mont Beuvray pour QGIS")), QStringLiteral("Mont Beuvray"));
+        QCOMPARE(placeAsked(QStringLiteral("Quelle est la latitude et la longitude de Saint-Aubin d'Angers ?")), QStringLiteral("Saint-Aubin d'Angers"));
+        QCOMPARE(placeAsked(QStringLiteral("coordonnées de bibracte")), QStringLiteral("bibracte"));
+        QCOMPARE(placeAsked(QStringLiteral("géolocalise l'abbaye de Cluny")), QStringLiteral("l'abbaye de Cluny"));
+        QCOMPARE(placeAsked(QStringLiteral("Où se trouve Bibracte sur la carte ?")), QStringLiteral("Bibracte"));
+        QCOMPARE(placeAsked(QStringLiteral("coordinates of Stonehenge")), QStringLiteral("Stonehenge"));
+        QCOMPARE(placeAsked(QStringLiteral("coordonnées du site archéologique de Glanum en degrés décimaux")), QStringLiteral("Glanum"));
+        QVERIFY(placeAsked(QStringLiteral("Où se trouve le fichier de courbe ?")).isEmpty());
+        QVERIFY(placeAsked(QStringLiteral("convertis les coordonnées 48°51'24\" N en décimal")).isEmpty());
+        QVERIFY(placeAsked(QStringLiteral("donne les coordonnées de ces points en DMS")).isEmpty());
+        QVERIFY(placeAsked(QStringLiteral("quelle est la latitude de référence pour la réduction ?")).isEmpty());
+        QVERIFY(placeAsked(QStringLiteral("Calibre 14C 3000 ± 30 avec IntCal20")).isEmpty());
+
+        QCOMPARE(sitesNamed(QStringLiteral("Inclinaison 65° alpha95 1,2 : réduis-la au site de Saint-Aubin d'Angers")),
+                 QStringList{ QStringLiteral("Saint-Aubin d'Angers") });
+        QCOMPARE(sitesNamed(QStringLiteral("Réduction à Paris de l'inclinaison mesurée à Rennes")), QStringList{ QStringLiteral("Rennes") });
+        QCOMPARE(sitesNamed(QStringLiteral("VGP du site de Lyon et de Vienne")), QStringList{ QStringLiteral("Lyon") });
+        QCOMPARE(sitesNamed(QStringLiteral("Réduis l'inclinaison 64 aux coordonnées de Saint-Aubin d'Angers")),
+                 QStringList{ QStringLiteral("Saint-Aubin d'Angers") });
+        QVERIFY(amContext(QStringLiteral("réduis l'inclinaison au site de X")) && !amContext(QStringLiteral("coordonnées de Bibracte")));
+        QVERIFY(sitesNamed(QStringLiteral("am Rennes2025 inclinaison 65 alpha95 1.2")).isEmpty());
+        QVERIFY(sitesNamed(QStringLiteral("moyenne de Fisher des directions, inclinaison 64")).isEmpty());
+        QVERIFY(sitesNamed(QStringLiteral("réduis l'inclinaison 65 au site d'Angers (47.47° N)")).isEmpty());   // coordonnées données
+        QVERIFY(sitesNamed(QStringLiteral("Calibre la date 14C du site de Bibracte")).isEmpty());              // pas d'archéomagnétisme
+        QVERIFY(hasCoordinates(QStringLiteral("lat 47,4712 lon -0,55")));
+        QVERIFY(hasCoordinates(QStringLiteral("47.4712, -0.5518")));
+        QVERIFY(!hasCoordinates(QStringLiteral("inclinaison 65° alpha95 1")));
+
+        QVERIFY(contactValid(QStringLiteral("prenom.nom@cnrs.fr")));
+        QVERIFY(contactValid(QStringLiteral("https://chronomodel.com")));
+        QVERIFY(!contactValid(QStringLiteral("philippe")));
+        // Identification par l'adresse du projet (10/12/2026) ; contact facultatif ajouté s'il est valide.
+        QVERIFY(Geocoder::userAgent().startsWith(QStringLiteral("SeldonH/")));
+        QVERIFY(Geocoder::userAgent().endsWith(QStringLiteral("(+https://github.com/chrono35/SeldonH)")));
+        QVERIFY(Geocoder::userAgent(QStringLiteral("philippe")).endsWith(QStringLiteral("(+https://github.com/chrono35/SeldonH)")));
+        QVERIFY(Geocoder::userAgent(QStringLiteral("a@b.fr")).endsWith(QStringLiteral("(+https://github.com/chrono35/SeldonH; a@b.fr)")));
+        QVERIFY(isEmail(QStringLiteral(" a@b.fr ")));
+        QVERIFY(!isEmail(QStringLiteral("https://chronomodel.com")));
+        QCOMPARE(kManyLookups, 50);
+
+        // Réponse au format jsonv2 de /search (champs documentés par Nominatim) ; le second résultat est le même lieu.
+        const QByteArray json = R"([
+          {"place_id":1,"licence":"Data © OpenStreetMap contributors, ODbL 1.0.","osm_type":"relation","osm_id":178351,
+           "lat":"47.4739884","lon":"-0.5515588","category":"boundary","type":"administrative","place_rank":16,
+           "importance":0.62,"addresstype":"city","name":"Angers","display_name":"Angers, Maine-et-Loire, Pays de la Loire, France"},
+          {"place_id":2,"osm_type":"node","osm_id":26691412,"lat":"47.4711616","lon":"-0.5518257","type":"city",
+           "importance":0.5,"name":"Angers","display_name":"Angers, Maine-et-Loire, France"},
+          {"place_id":3,"osm_type":"node","osm_id":42,"lat":"45.25","lon":"-75.6","type":"village",
+           "importance":0.2,"name":"Angers","display_name":"Angers, Ontario, Canada"},
+          {"place_id":4,"lat":"abc","lon":"1"}])";
+        QString err;
+        const QVector<Place> p = parseNominatim(json, &err);
+        QVERIFY(err.isEmpty());
+        QCOMPARE(p.size(), 3);                                   // coordonnées illisibles : ignoré
+        QCOMPARE(p[0].name, QStringLiteral("Angers"));
+        QCOMPARE(p[0].osmUrl, QStringLiteral("https://www.openstreetmap.org/relation/178351"));
+        QVERIFY(std::abs(p[0].lat - 47.4739884) < 1e-9 && std::abs(p[0].lon + 0.5515588) < 1e-9);
+        const QVector<Place> d = distinct(p);
+        QCOMPARE(d.size(), 2);
+        QCOMPARE(d[1].label, QStringLiteral("Angers, Ontario, Canada"));
+        parseNominatim("{\"error\":\"x\"}", &err);
+        QVERIFY(!err.isEmpty());
+        QCOMPARE(decimal(-0.5515588), QStringLiteral("-0.551559"));
+        QCOMPARE(dms(47.4712, true), QStringLiteral("47° 28' 16,3\" N"));
+        QCOMPARE(dms(-0.5518, false), QStringLiteral("0° 33' 6,5\" O"));
+        QVERIFY(std::abs(distanceKm(48.856614, 2.3522219, 47.4739884, -0.5515588) - 264.6) < 1);
+
+        // Cache : retrouvé sans réseau (et sans adresse de contact), clé insensible à la casse et aux espaces.
+        QTemporaryDir dir;
+        const QString path = dir.filePath(QStringLiteral("geocache.json"));
+        { Cache c(path); c.put(QStringLiteral("Angers"), d); }
+        Cache c2(path);
+        QVector<Place> back;
+        QVERIFY(c2.find(QStringLiteral("  angers "), back));
+        QCOMPARE(back.size(), 2);
+        QCOMPARE(back[0].osmUrl, p[0].osmUrl);
+        // Lieux hors cache (à demander à OpenStreetMap), doublons comptés une fois.
+        QCOMPARE(uncachedCount(c2, { QStringLiteral("Angers"), QStringLiteral("Bibracte"), QStringLiteral(" bibracte ") }), 1);
+        QCOMPARE(uncachedCount(c2, { QStringLiteral("ANGERS") }), 0);
+        // Servi par le cache, sans contact ni réseau : réponse immédiate, sans erreur.
+        Geocoder g;
+        g.setCachePath(path);
+        QHash<QString, QVector<Place>> got;
+        QStringList errors;
+        QObject::connect(&g, &Geocoder::finished, [&](const QHash<QString, QVector<Place>>& r, const QStringList& e) { got = r; errors = e; });
+        g.lookup({ QStringLiteral("Angers") });
+        QCOMPARE(got.value(QStringLiteral("Angers")).size(), 2);
+        QVERIFY(errors.isEmpty());
+        QVERIFY(!g.busy());
+
+        // Arbre de décision : la demande directe mène à la feuille « coordonnees » ; en archéomagnétisme, non.
+        seldon::decision::registerBuiltinDetectors();
+        const seldon::decision::Tree& t = seldon::decision::Tree::builtin();
+        QVERIFY(seldon::decision::validateDetectors(t).isEmpty());
+        seldon::decision::Context c1;
+        c1.question = c1.keyed = QStringLiteral("Donne les coordonnées de Bibracte pour QGIS");
+        const seldon::decision::Walk w1 = seldon::decision::walk(t, c1);
+        QVERIFY(!w1.path.isEmpty());
+        QCOMPARE(w1.path.first().second, QStringLiteral("lieu"));
+        QCOMPARE(w1.leaf.action, QStringLiteral("coordonnees"));
+        seldon::decision::Context cAm;
+        cAm.question = cAm.keyed = QStringLiteral("Réduis l'inclinaison 64 aux coordonnées de Saint-Aubin d'Angers");
+        const seldon::decision::Walk w2 = seldon::decision::walk(t, cAm);
+        QVERIFY(w2.path.isEmpty() || w2.path.first().second != QStringLiteral("lieu"));
+    }
+
+    void staticMap()
+    {
+        // Carte statique (09/12/2026) : projection, tuiles nécessaires, cadrage, assemblage (tuiles factices, sans réseau).
+        using namespace seldon::geo;
+        QCOMPARE(lonToX(-180, 0), 0.0);
+        QCOMPARE(lonToX(0, 1), 256.0);
+        QVERIFY(std::abs(latToY(0, 1) - 256.0) < 1e-9);
+        QVERIFY(latToY(85.06, 3) >= -1e-6 && latToY(-85.06, 3) <= 256 * 8 + 1e-6);   // pôles bornés
+        QVERIFY(std::abs(metersPerPixel(0, 0) - 156543.03392) < 1e-6);
+
+        Place angers;
+        angers.name = QStringLiteral("Angers"); angers.lat = 47.4739884; angers.lon = -0.5515588;
+        angers.box = true; angers.south = 47.4377; angers.north = 47.5265; angers.west = -0.6176; angers.east = -0.5065;
+        const QSize size(640, 420);
+        const MapView v = viewFor({ angers }, size);
+        QVERIFY(v.z >= 11 && v.z <= 13);                        // une commune
+        const QPointF c = v.toImage(angers.lat, angers.lon);
+        QVERIFY(c.x() > 0 && c.x() < size.width() && c.y() > 0 && c.y() < size.height());
+        const QPointF nw = v.toImage(angers.north, angers.west), se = v.toImage(angers.south, angers.east);
+        QVERIFY(nw.x() >= 0 && nw.y() >= 0 && se.x() <= size.width() && se.y() <= size.height());   // emprise visible
+        const auto tiles = v.tiles();
+        QVERIFY(tiles.size() >= 6 && tiles.size() <= 12);       // 640 × 420 : 3 à 4 tuiles de large, 2 à 3 de haut
+        for (const auto& t : tiles) {
+            QVERIFY(t.second.x() > -256 && t.second.x() < size.width() && t.second.y() > -256 && t.second.y() < size.height());
+            QVERIFY(t.first.x >= 0 && t.first.x < (1 << v.z));
+        }
+
+        Place point;                                            // sans emprise : voisinage d'environ 1 km
+        point.lat = 46.923; point.lon = 4.037;
+        QVERIFY(viewFor({ point }, size).z >= 14);
+        Place ontario;                                          // homonymes éloignés : les deux visibles, zoom faible
+        ontario.lat = 45.25; ontario.lon = -75.6;
+        const MapView vw = viewFor({ angers, ontario }, size);
+        QVERIFY(vw.z <= 4);
+        for (const Place& p : { angers, ontario }) {
+            const QPointF q = vw.toImage(p.lat, p.lon);
+            QVERIFY(q.x() > 20 && q.x() < size.width() - 20 && q.y() > 20 && q.y() < size.height() - 20);
+        }
+        Place pacific1, pacific2;                               // longitude qui fait le tour : tuiles ramenées dans [0, 2^z[
+        pacific1.lat = 0; pacific1.lon = 179.9; pacific2.lat = 1; pacific2.lon = 179.95;
+        for (const auto& t : viewFor({ pacific1, pacific2 }, size).tiles()) QVERIFY(t.first.x >= 0);
+
+        // Assemblage : tuiles unies (vert) ; épingle rouge au-dessus du lieu, mention en bas à droite, échelle en bas à gauche.
+        int asked = 0;
+        const QImage img = compose(v, [&](const TileKey&) { ++asked; QImage t(256, 256, QImage::Format_RGB32); t.fill(QColor(0, 160, 0)); return t; }, { angers });
+        QCOMPARE(img.size(), size);
+        QCOMPARE(asked, tiles.size());
+        const QColor pinColor = img.pixelColor(int(c.x()), int(c.y() - 6));
+        QVERIFY(pinColor.red() > 150 && pinColor.green() < 100);   // corps de l'épingle
+        QCOMPARE(img.pixelColor(size.width() / 2, 5), QColor(0, 160, 0));   // tuiles dessinées ailleurs
+        const QColor att = img.pixelColor(size.width() - 4, size.height() - 4);
+        QVERIFY(att.red() > 200 && att.green() > 200 && att.blue() > 200);   // fond clair de la mention
+        // Tuiles absentes (hors ligne) : fond gris, l'épingle reste.
+        const QImage empty = compose(v, [](const TileKey&) { return QImage(); }, { angers });
+        QCOMPARE(empty.pixelColor(size.width() / 2, 5), QColor(0xe5, 0xe3, 0xdf));
+        if (!qEnvironmentVariableIsEmpty("SELDON_MAP_PNG")) {   // aperçu pour relecture
+            img.save(qEnvironmentVariable("SELDON_MAP_PNG"));
+            compose(vw, [](const TileKey& k) { QImage t(256, 256, QImage::Format_RGB32); t.fill((k.x + k.y) % 2 ? QColor(170, 211, 223) : QColor(242, 239, 233)); return t; },
+                    { angers, ontario }).save(qEnvironmentVariable("SELDON_MAP_PNG") + QStringLiteral(".2.png"));
+        }
+
+        // Emprise gardée dans le cache des lieux.
+        const QByteArray json = R"([{"lat":"47.47","lon":"-0.55","name":"Angers","display_name":"Angers","boundingbox":["47.4377","47.5265","-0.6176","-0.5065"]}])";
+        const QVector<Place> pl = parseNominatim(json);
+        QVERIFY(pl.size() == 1 && pl[0].box && std::abs(pl[0].west + 0.6176) < 1e-9);
+        QTemporaryDir dir;
+        { Cache cc(dir.filePath(QStringLiteral("g.json"))); cc.put(QStringLiteral("Angers"), pl); }
+        QVector<Place> back;
+        QVERIFY(Cache(dir.filePath(QStringLiteral("g.json"))).find(QStringLiteral("angers"), back));
+        QVERIFY(back.size() == 1 && back[0].box && std::abs(back[0].north - 47.5265) < 1e-9);
+    }
+
+    void decisionDoubt()
+    {
+        // Notation des choix par le modèle local (09/12/2026) : question à l'utilisateur sous le seuil de doute.
+        using namespace seldon::decision;
+        const Node* strati = Tree::builtin().node(QStringLiteral("modele_strati"));
+        const Node* type = Tree::builtin().node(QStringLiteral("modele_type_courbe"));
+        QVERIFY(strati && type);
+        QCOMPARE(strati->choices.size(), 2);
+        QVERIFY(inDoubt(*strati, { 0.61, 0.39 }, 80));
+        QVERIFY(!inDoubt(*strati, { 0.95, 0.05 }, 80));
+        QVERIFY(!inDoubt(*strati, { 0.80, 0.20 }, 80));          // au seuil : le modèle choisit
+        QVERIFY(!inDoubt(*strati, { 0.51, 0.49 }, 0));           // seuil 0 : jamais
+        QVERIFY(!inDoubt(*strati, {}, 80));                      // pas de notation (modèle distant)
+        QVERIFY(!inDoubt(*strati, { 0.3, 0.3, 0.4 }, 80));       // autant de pourcentages que de choix, sinon ignorés
+        std::vector<double> p(static_cast<size_t>(type->choices.size()), 0.01);
+        p[7] = 0.61; p[4] = 0.30;                                // inc_dec, puis inclinaison (selftest Qwen3.5-2B)
+        QVERIFY(inDoubt(*type, p, 80));
+        const std::vector<int> o = byProbability(p);
+        QCOMPARE(type->choices[o[0]].id, QStringLiteral("inc_dec"));
+        QCOMPARE(type->choices[o[1]].id, QStringLiteral("inclinaison"));
+        QCOMPARE(o[2], 0);                                       // égalité : ordre de l'arbre
+        QCOMPARE(byProbability({ 0.2, 0.5, 0.3 }), (std::vector<int>{ 1, 2, 0 }));
     }
 
     void decisionTree()
@@ -8523,6 +9081,29 @@ private slots:
         l = one("hist(x; 2; 0; 4)");
         QVERIFY(l.matrix == (QVector<double>{ 1, 7 }) && l.details.contains(QStringLiteral("2 valeur(s) hors")));   // numpy : [1 7]
         QVERIFY(one("hist(5; 5; 5)").matrix == (QVector<double>{ 3 }));
+        // Arguments nommés (01/12/2026) : largeur h, nombre de classes n, min, max.
+        // numpy.histogram(x, bins=[1, 4, 7, 10]) : [6 3 1] ; bins=[0, 2, 4, 6] : [1 5 3] (10 hors limites) ;
+        // bins=[1, 5, 9, 13] : [8 1 1].
+        l = one("hist(x; h = 3)");
+        QVERIFY(l.ok && l.matrix == (QVector<double>{ 6, 3, 1 }) && l.details.contains(QStringLiteral("largeur donnée")));
+        QVERIFY(l.plot.value("series").toArray().at(0).toObject().value("barwidth").toDouble() == 3.0);
+        l = one("hist(x; h = 2; min = 0; max = 6)");
+        QVERIFY(l.ok && l.matrix == (QVector<double>{ 1, 5, 3 }) && l.details.contains(QStringLiteral("1 valeur(s) hors")));
+        l = one("hist(x; h = 4)");                                                            // dernière classe [9 ; 13]
+        QVERIFY(l.matrix == (QVector<double>{ 8, 1, 1 }) && l.details.contains(QStringLiteral("de 1 à 13")) && !l.details.contains(QStringLiteral("hors")));
+        QVERIFY(one("hist(x; n = 3)").matrix == (QVector<double>{ 6, 3, 1 }));
+        QVERIFY(one("hist(x; classes = 2; min = 0; max = 4)").matrix == (QVector<double>{ 1, 7 }));
+        QVERIFY(one("hist(x; 2; max = 4; min = 0)").matrix == (QVector<double>{ 1, 7 }));
+        QVERIFY(one("hist(x, h=1.5)").matrix == (QVector<double>{ 3, 3, 3, 0, 0, 1 }));    // virgule séparatrice, point décimal
+        QVERIFY(one("hist([0,1; 0,2; 0,3; 0,4]; h = 0,1)").matrix == (QVector<double>{ 1, 1, 2 }));   // 0,3/0,1 = 2,999… : classe 3
+        QVERIFY(one("hist(5; 5; 5; h = 2)").matrix == (QVector<double>{ 3 }));
+        QVERIFY(one("hist(x; h = 2; n = 3)").error.contains(QStringLiteral("pas les deux")));
+        QVERIFY(one("hist(x; 3; h = 2)").error.contains(QStringLiteral("deux fois")));
+        QVERIFY(one("hist(x; h = 0)").error.contains(QStringLiteral("positive")));
+        QVERIFY(one("hist(x; largeur = 0,001)").error.contains(QStringLiteral("1000 au plus")));
+        QVERIFY(one("hist(x; z = 2)").error.contains(QStringLiteral("inconnu")));
+        QVERIFY(one("moyenne(x; h = 2)").error.contains(QStringLiteral("argument nommé")));
+        QVERIFY(c.isCalculation("hist(x; h = 2)"));
         // Courbe X/Y avec erreurs, nuage.
         c.evaluate("age = [100; 200; 300]; prof = [1,5; 2; 3,2]");
         l = one("courbe(age; prof; 0,2)");
@@ -8569,7 +9150,7 @@ private slots:
             if (ex.text.contains(QStringLiteral("hist(")) || ex.text.contains(QStringLiteral("courbe(")) || ex.text.contains(QStringLiteral("boxplot(")))
                 QVERIFY2(!lines.last().plot.isEmpty(), qPrintable(ex.text));
         }
-        QCOMPARE(nEx, 5);
+        QCOMPARE(nEx, 6);
         // Calcul demandé par le modèle : graphique dans le panneau, consigne de ne pas le décrire ; tableau dans la fiche.
         RunOutcome o = MethodRunner::run({ QJsonObject{ { "method", "expr" }, { "expr", "hist([1; 2; 2; 3])" } },
                                            QJsonObject{ { "method", "expr" }, { "expr", "valeurs_propres([2 0; 0 1])" } } });
@@ -8797,6 +9378,30 @@ private slots:
         QCOMPARE(o.text.trimmed(), QStringLiteral("6 2449"));
         o = sc::run(QStringLiteral("seldon.calc('sqrt(')"));
         QVERIFY(!o.ok && o.error.contains(QStringLiteral("seldon.calc")));
+        // Graphiques (02/12/2026, prompt réel « fait l'histogramme » des Fa d'un tableau collé) : seldon.hist et compagnie
+        // tracent dans le panneau ; seldon.calc("hist(…)") garde aussi son graphique.
+        o = sc::run(QStringLiteral("const c = seldon.hist([81.11, 97.8, 102.43, null, 104.35, 98.58], { n: 3, x: 'Fa (µT)' });"
+                                   "print(c.join(','))"));
+        QVERIFY2(o.ok, qPrintable(o.error));
+        QCOMPARE(o.plots.size(), 1);
+        QCOMPARE(o.plots[0].value("title").toString(), QStringLiteral("Histogramme (Fa (µT))"));
+        QCOMPARE(o.plots[0].value("xlabel").toString(), QStringLiteral("Fa (µT)"));
+        QCOMPARE(o.text.trimmed().split('\n').last(), QStringLiteral("1,0,4"));
+        o = sc::run(QStringLiteral("seldon.hist([1, 2, 3, 4], { h: 2, titre: 'Essai' }); seldon.calc('hist([1; 2; 3])');"
+                                   "seldon.nuage([1, 2, 3], [2, 4, 6]); seldon.courbe([1, 2], [3, 4], 0.5);"
+                                   "seldon.boxplot([[1, 2, 3, 4], [5, 6, 7]], { noms: ['A', 'B'] })"));
+        QVERIFY2(o.ok, qPrintable(o.error));
+        QCOMPARE(o.plots.size(), 5);
+        QCOMPARE(o.plots[0].value("title").toString(), QStringLiteral("Essai"));
+        QCOMPARE(o.plots[4].value("boxes").toArray()[1].toObject().value("name").toString(), QStringLiteral("B"));
+        o = sc::run(QStringLiteral("seldon.hist(12)"));
+        QVERIFY(!o.ok && o.error.contains(QStringLiteral("seldon.hist")));
+        {
+            const RunOutcome ho = sc::outcome(QJsonObject{ { "method", "script" }, { "code", "seldon.hist([1, 2, 2, 3])" } });
+            QCOMPARE(ho.extraPlots.size(), 1);
+            QVERIFY(ho.promptBlock.contains(QStringLiteral("Graphiques produits : 1")));
+            QVERIFY(!ho.promptBlock.contains(QStringLiteral("n'a rien affiché")));
+        }
         // Tirages reproductibles : Math.random remplacé, graine 1 par défaut ; seed() change la suite.
         const QString draw = QStringLiteral("print(Math.random(), seldon.normal(0, 1))");
         QCOMPARE(sc::run(draw).text, sc::run(draw).text);

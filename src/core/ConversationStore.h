@@ -73,6 +73,7 @@ struct DisplayItem {
 struct Conversation {
     QString              id;
     QString              title;
+    bool                 customTitle = false;   // titre choisi par l'utilisateur (sinon : première question, recalculée)
     QDateTime            created;
     QDateTime            updated;
     QString              backend;       // « local » ou « distant : modèle » (information)

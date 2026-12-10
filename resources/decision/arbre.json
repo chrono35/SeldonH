@@ -1,11 +1,22 @@
 {
-  "version": 1,
-  "description": "Arbre de décision de SeldonH : questions fermées posées au modèle de langage pour aiguiller une demande vers les outils et les fiches. Chaque choix mène à un autre nœud (« suite ») ou à une feuille (« feuille » : outils, fiches, action). Les identifiants de choix sont en minuscules ASCII : le modèle local ne peut répondre qu'avec eux (grammaire). Un choix qui mène à un autre nœud peut apporter des éléments (« ajoute » : fiches, paramètres comme le type de courbe), cumulés jusqu'à la feuille.",
+  "version": 2,
+  "description": "Arbre de décision de SeldonH : questions fermées posées au modèle de langage pour aiguiller une demande vers les outils et les fiches. Chaque choix mène à un autre nœud (« suite ») ou à une feuille (« feuille » : outils, fiches, action). Les identifiants de choix sont en minuscules ASCII : le modèle local ne peut répondre qu'avec eux (grammaire). Un choix qui mène à un autre nœud peut apporter des éléments (« ajoute » : fiches, paramètres comme le type de courbe), cumulés jusqu'à la feuille. SeldonH répond lui-même à un nœud quand un de ses détecteurs est sûr (« detecteurs » : règles essayées dans l'ordre, { \"si\": prédicat, \"choix\": id } ou { \"valeur\": détecteur } ; « ? » : demander à l'utilisateur) ; sinon la question est posée au modèle de langage.",
   "racine": "intention",
   "noeuds": {
     "intention": {
       "titre": "demande",
       "question": "Que demande l'utilisateur ?",
+      "detecteurs": [
+        { "si": "demande_modele", "choix": "modele" },
+        { "si": "question_aide", "choix": "aide" },
+        { "si": "lieu_demande", "choix": "lieu" },
+        { "si": "question_resultats", "choix": "resultats" },
+        { "si": "liste_courbes", "choix": "courbes" },
+        { "si": "relation_dates", "choix": "relation" },
+        { "si": "evenement_ou_combinaison", "choix": "evenement" },
+        { "si": "methode_citee", "choix": "dater" },
+        { "si": "tableau_courant", "choix": "tableau" }
+      ],
       "choix": [
         {
           "id": "dater",
@@ -104,6 +115,13 @@
           }
         },
         {
+          "id": "lieu",
+          "libelle": "trouver les coordonnées géographiques d'un lieu (latitude, longitude), par exemple pour un autre logiciel",
+          "feuille": {
+            "action": "coordonnees"
+          }
+        },
+        {
           "id": "aide",
           "libelle": "savoir comment utiliser SeldonH",
           "feuille": {
@@ -125,6 +143,9 @@
     "methode": {
       "titre": "méthode",
       "question": "Quelle méthode de datation ?",
+      "detecteurs": [
+        { "valeur": "methode_citee" }
+      ],
       "choix": [
         {
           "id": "c14",
@@ -217,6 +238,10 @@
     "relation_source": {
       "titre": "dates à relier",
       "question": "Les dates à relier sont-elles des datations indépendantes, ou des Events d'un calcul ChronoModel (traces jointes) ?",
+      "detecteurs": [
+        { "si": "traces_jointes", "choix": "traces" },
+        { "si": "toujours", "choix": "independantes" }
+      ],
       "choix": [
         {
           "id": "independantes",
@@ -248,6 +273,10 @@
     "evenement": {
       "titre": "événement ou combinaison",
       "question": "S'agit-il d'un événement (plusieurs datations d'un même événement archéologique) ou de la combinaison de mesures d'une même date ?",
+      "detecteurs": [
+        { "si": "combinaison", "choix": "combinaison" },
+        { "si": "evenement", "choix": "evenement" }
+      ],
       "choix": [
         {
           "id": "evenement",
@@ -257,6 +286,7 @@
               "calculer_evenement"
             ],
             "fiches": [
+              "31_calcul_plusieurs_dates",
               "02_chronomodel_concepts"
             ]
           }
@@ -278,6 +308,11 @@
     "modele_courbe": {
       "titre": "courbe",
       "question": "Le modèle ChronoModel demandé décrit-il une courbe (mode courbe : âge-profondeur, variation d'une grandeur dans le temps, archéomagnétisme) ?",
+      "detecteurs": [
+        { "si": "age_profondeur", "choix": "oui" },
+        { "si": "courbe_demandee", "choix": "oui" },
+        { "si": "aucun_mot_de_courbe", "choix": "non" }
+      ],
       "choix": [
         {
           "id": "non",
@@ -294,6 +329,10 @@
     "modele_type_courbe": {
       "titre": "type de courbe",
       "question": "Quel type de courbe ?",
+      "detecteurs": [
+        { "si": "age_profondeur", "choix": "profondeur" },
+        { "valeur": "type_de_courbe" }
+      ],
       "choix": [
         {
           "id": "profondeur",
@@ -426,6 +465,12 @@
     "modele_strati": {
       "titre": "stratigraphie",
       "question": "Le texte donne-t-il un ordre entre des couches, des unités ou des Events (stratigraphie : au-dessus, au-dessous, recoupe, scelle) ?",
+      "detecteurs": [
+        { "si": "ordre_ecrit", "choix": "oui" },
+        { "si": "age_profondeur_superposition", "choix": "oui" },
+        { "si": "age_profondeur_sans_ordre", "choix": "?" },
+        { "si": "strati_niee", "choix": "non" }
+      ],
       "choix": [
         {
           "id": "oui",
@@ -454,6 +499,11 @@
     "resultats": {
       "titre": "résultats",
       "question": "Quels résultats de ChronoModel ?",
+      "detecteurs": [
+        { "si": "courbes_chronomodel_jointes", "choix": "courbe" },
+        { "si": "traces_jointes", "choix": "traces" },
+        { "si": "journaux_joints", "choix": "journal" }
+      ],
       "choix": [
         {
           "id": "journal",

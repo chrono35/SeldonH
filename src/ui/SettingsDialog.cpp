@@ -328,6 +328,31 @@ SettingsDialog::SettingsDialog(const AppSettings& s, QWidget* parent) : QDialog(
     skillChars_->setToolTip(tr("Quantité maximale de connaissances (compétences) ajoutées à chaque question."));
     form->addRow(tr("Budget des compétences"), skillChars_);
 
+    treeDoubt_ = new QSpinBox;
+    treeDoubt_->setRange(0, 100);
+    treeDoubt_->setSingleStep(5);
+    treeDoubt_->setSuffix(tr(" %"));
+    treeDoubt_->setSpecialValueText(tr("jamais"));
+    treeDoubt_->setValue(s.treeDoubt);
+    treeDoubt_->setToolTip(tr("Aiguillage d'une demande de modèle (courbe ? type de courbe ? stratigraphie ?) avec un modèle local : "
+                              "quand la réponse la plus probable du modèle de langage est sous ce pourcentage, SeldonH vous pose "
+                              "la question au lieu de choisir. « jamais » : le modèle choisit toujours."));
+    form->addRow(tr("Question en cas de doute"), treeDoubt_);
+
+    geoEnabled_ = new QCheckBox(tr("Chercher les coordonnées des lieux sur OpenStreetMap (Internet)"));
+    geoEnabled_->setChecked(s.geoEnabled);
+    geoEnabled_->setToolTip(tr("« Coordonnées de Bibracte », « réduis au site de Saint-Aubin d'Angers » : SeldonH cherche le lieu "
+                               "avec le service Nominatim d'OpenStreetMap (une requête par seconde au plus, résultats gardés sur cet "
+                               "ordinateur). Sans Internet, les lieux déjà cherchés restent disponibles."));
+    form->addRow(QString(), geoEnabled_);
+    geoContact_ = new QLineEdit(s.geoContact);
+    geoContact_->setPlaceholderText(tr("facultatif : courriel ou adresse web"));
+    geoContact_->setToolTip(tr("Facultatif. SeldonH s'identifie auprès d'OpenStreetMap par l'adresse du projet. Une adresse de "
+                               "contact, si vous en donnez une, est ajoutée à chaque recherche de lieu (rien d'autre) ; elle est "
+                               "proposée, sans obligation, quand plus de 50 lieux sont cherchés d'un coup."));
+    expanding(geoContact_);
+    form->addRow(tr("Contact OpenStreetMap"), geoContact_);
+
     form->addRow(tr("Dossier des compétences"), row(skillsDir_, s.skillsDir, &SettingsDialog::browseSkills));
 
     dateFormat_ = new QComboBox;
@@ -656,6 +681,9 @@ AppSettings SettingsDialog::settings() const
     a.showThinking = showThinking_->isChecked();
     a.calcComment = calcComment_->currentData().toInt();
     a.skillChars  = skillChars_->value();
+    a.treeDoubt   = treeDoubt_->value();
+    a.geoEnabled  = geoEnabled_->isChecked();
+    a.geoContact  = geoContact_->text().trimmed();
     a.skillsDir   = skillsDir_->text().trimmed();
     a.dateFormat  = dateFormat_->currentData().toString();
     a.decimals    = decimals_->value();

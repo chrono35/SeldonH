@@ -17,3 +17,5 @@ Paramètres (`law`) : normal (mean, sd) ; lognormal (median et factor, ou meanlo
 Valeurs **données par l'utilisateur** (tableau de mesures) : `x` commun ou propre à chaque série et `y` dans la série, même longueur, au moins 2 points. N'invente aucune valeur. Le bloc n'accepte ni « type », ni nom de courbe de référence : un bloc invalide n'est pas dessiné.
 
 Avec `"fill": true` (par défaut pour une loi), seule la **région HPD** de chaque densité est remplie (95 % ; `"hpd": 68` pour 68 %, `"hpd": 0` pour tout remplir), sans échelle verticale (`"yaxis": true` pour la réafficher). Une couleur seulement si l'utilisateur la demande : `"color": "#e1572a"` dans la série.
+
+Histogramme, nuage de points ou boîte à moustaches de valeurs : `hist`, `nuage`, `boxplot` de la calculatrice ; sur les colonnes d'un tableau, `seldon.hist`… dans un programme JavaScript (fiche « Programmes sur des données »). Jamais de bloc « calcul » de méthode « plot ».

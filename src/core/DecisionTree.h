@@ -40,7 +40,11 @@ SPDX-License-Identifier: GPL-3.0-or-later
 #include <QJsonObject>
 #include <QString>
 #include <QStringList>
+#include <QSet>
 #include <QVector>
+
+#include <functional>
+#include <vector>
 
 namespace seldon {
 namespace decision {
@@ -61,8 +65,19 @@ struct Choice {
     bool isLeaf() const { return next.isEmpty(); }
 };
 
+// Règle de détection (clé « detecteurs » d'un nœud, 02/12/2026) : SeldonH répond lui-même au nœud quand un détecteur est
+// sûr, sans poser la question au modèle de langage. Les règles sont essayées dans l'ordre ; la première qui répond l'emporte.
+//   { "si": "<prédicat>", "choix": "<id>" }   le prédicat est vrai → ce choix (« ? » : SeldonH demande à l'utilisateur) ;
+//   { "valeur": "<détecteur>" }               le détecteur rend lui-même l'identifiant du choix (vide : règle suivante).
+struct Rule {
+    QString predicate;       // nom d'un prédicat enregistré (registerPredicate), ou vide
+    QString value;           // nom d'un détecteur de valeur enregistré (registerValue), ou vide
+    QString choice;          // choix rendu quand le prédicat est vrai
+};
+
 struct Node {
     QString id;
+    QVector<Rule> rules;     // détecteurs de SeldonH, essayés avant la question au modèle de langage
     QString title;           // titre court montré à l'utilisateur (« courbe », « stratigraphie »)
     QString question;
     QVector<Choice> choices;
@@ -94,6 +109,42 @@ private:
     QStringList order_;
 };
 
+// --- Détecteurs (02/12/2026) -------------------------------------------------------------------------------------------
+// Ce que SeldonH sait de la question au moment de l'aiguillage. Les détecteurs sont enregistrés par nom (voir
+// RouteDetectors.cpp) et cités par l'arbre : la logique reste dans le code, l'arbre dit seulement où l'appliquer.
+struct Context {
+    QString     question;    // dernière question, telle que tapée
+    QString     keyed;       // la même, ramenée au français par le lexique (mots-clés des détecteurs)
+    QStringList earlier;     // questions précédentes de la conversation (plus ancienne d'abord)
+    QVector<QPair<QString, QString>> path;   // chemin déjà parcouru (nœud, choix)
+    QSet<QString> state;     // état de SeldonH : « traces », « resultats », « question_resultats », « tableau »,
+                             // « courbes_chronomodel », « piece_jointe », « modele_existant »
+    bool has(const QString& s) const { return state.contains(s); }
+    bool passedBy(const QString& node, const QString& choice) const;
+};
+using Predicate = std::function<bool(const Context&)>;
+using ValueDetector = std::function<QString(const Context&)>;
+void registerPredicate(const QString& name, Predicate p);
+void registerValue(const QString& name, ValueDetector d);
+QStringList registeredDetectors();           // noms des prédicats et détecteurs de valeur connus
+// Réponse de SeldonH à un nœud : identifiant de choix, « ? » (à demander à l'utilisateur), ou vide (le modèle de langage
+// tranche). Un détecteur inconnu est ignoré (signalé par validateDetectors).
+QString detect(const Node& n, const Context& c);
+// Problèmes des règles : détecteur inconnu, choix inexistant, règle sans « si » ni « valeur ».
+QStringList validateDetectors(const Tree& t);
+
+// Parcours par les seuls détecteurs, depuis `start` (racine par défaut) : s'arrête à une feuille, à un nœud où aucun
+// détecteur ne répond (`stoppedAt`), ou à « ? ». Sert à l'aiguillage « en ombre » : le chemin que prendrait l'arbre est
+// calculé pour chaque question et gardé dans l'export du prompt, sans rien changer à la réponse.
+struct Walk {
+    QVector<QPair<QString, QString>> path;
+    QString stoppedAt;       // nœud sans réponse sûre (vide : feuille atteinte)
+    bool    askUser = false; // arrêt sur « ? »
+    Leaf    leaf;            // cumul du chemin (accumulate)
+    QJsonObject toJson() const;
+};
+Walk walk(const Tree& t, const Context& c, const QString& start = QString());
+
 // Ce qu'apporte un chemin (couples nœud, choix, de la racine à la feuille) : fiches, outils et paramètres des « ajoute »
 // rencontrés, puis ceux de la feuille (une clé de la feuille l'emporte) ; action de la feuille. Fiches sans doublon.
 Leaf accumulate(const Tree& t, const QVector<QPair<QString, QString>>& path);
@@ -120,6 +171,13 @@ QString promptFor(const Node& n, const QString& userQuestion);
 // gras, point final tolérés), sinon un seul identifiant présent comme mot ; vide si rien ou plusieurs. Le raisonnement
 // (<think>…</think>) est ignoré ; non refermé (réponse coupée), la réponse est vide.
 QString parseAnswer(const Node& n, const QString& answer);
+
+// Doute du modèle de langage (09/12/2026) : probabilités des choix d'un nœud (notation du modèle local, somme 1).
+// Vrai si le choix le plus probable est sous le seuil (en %) ; seuil 0 : jamais de doute ; probabilités absentes ou
+// incohérentes (nombre différent des choix) : pas de doute, la réponse lue suit le chemin habituel.
+bool inDoubt(const Node& n, const std::vector<double>& probs, int thresholdPercent);
+// Rangs des choix, du plus probable au moins probable (ordre de l'arbre à égalité).
+std::vector<int> byProbability(const std::vector<double>& probs);
 
 } // namespace decision
 } // namespace seldon

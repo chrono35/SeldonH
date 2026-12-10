@@ -36,6 +36,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <limits>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -100,6 +102,7 @@ bool LlmCore::load(const LlmParams& p, std::string& err, const std::function<boo
 
     static std::once_flag once;
     std::call_once(once, [&p] {
+        (void)p;                       // utilisé seulement avec SELDON_GGML_DL (backends chargés dynamiquement)
         llama_log_set(logCallback, nullptr);
 #ifdef SELDON_GGML_DL
         loadBackends(p.backendDir);
@@ -170,6 +173,9 @@ bool LlmCore::load(const LlmParams& p, std::string& err, const std::function<boo
     chatTemplate_ = tmpl ? tmpl : "";
     chatML_ = chatTemplate_.find("<|im_start|>") != std::string::npos;
     templateHasThinkSwitch_ = chatTemplate_.find("enable_thinking") != std::string::npos;
+    bailing_ = !chatML_ && chatTemplate_.find("<role>ASSISTANT</role>") != std::string::npos
+               && chatTemplate_.find("<|role_end|>") != std::string::npos
+               && chatTemplate_.find("detailed thinking") != std::string::npos;
     needCheckpoints_ = llama_model_is_recurrent(model_) || llama_model_is_hybrid(model_);
     cached_.clear();
     checkpoints_.clear();
@@ -244,6 +250,7 @@ bool LlmCore::restoreCheckpoint(size_t maxTokens, size_t& restored)
 std::string LlmCore::formatPrefix(const std::vector<ChatMessage>& chat, size_t n) const
 {
     n = std::min(n, chat.size());
+    if (bailing_) return formatBailing(chat, n, lastThinking_, false);
     if (chatML_ || chatTemplate_.empty()) {
         std::string s;
         for (size_t i = 0; i < n; ++i) s += "<|im_start|>" + chat[i].role + "\n" + chat[i].content + "<|im_end|>\n";
@@ -399,6 +406,11 @@ std::string LlmCore::formatPrompt(const std::vector<ChatMessage>& chat, bool ena
     };
 
     if (chatML_ || chatTemplate_.empty()) return chatml();
+    if (bailing_) {
+        lastThinking_ = enableThinking && templateHasThinkSwitch_;
+        if (endsInThink) *endsInThink = lastThinking_;
+        return formatBailing(chat, chat.size(), lastThinking_, true);
+    }
 
     std::vector<llama_chat_message> msgs;
     msgs.reserve(chat.size());
@@ -417,6 +429,31 @@ std::string LlmCore::formatPrompt(const std::vector<ChatMessage>& chat, bool ena
     }
     if (n < 0) return chatml();     // gabarit non reconnu : repli sur ChatML
     return std::string(buf.data(), static_cast<size_t>(n));
+}
+
+// Gabarit « Bailing V3 » (Ling 3.0), réécrit d'après le Jinja du GGUF : système + « detailed thinking on|off »,
+// HUMAN / ASSISTANT / OBSERVATION terminés par <|role_end|>, réponses passées avec un bloc de réflexion vide, et
+// « <role>ASSISTANT</role>\n<think> » (réflexion) ou « …\n<think></think> » (sans) pour la génération.
+std::string LlmCore::formatBailing(const std::vector<ChatMessage>& chat, size_t n, bool thinking, bool generation) const
+{
+    const std::string option = std::string("detailed thinking ") + (thinking ? "on" : "off");
+    std::string s = "<role>SYSTEM</role>";
+    size_t i = 0;
+    if (!chat.empty() && chat[0].role == "system") {
+        s += chat[0].content + "\n" + option + "<|role_end|>";
+        i = 1;
+    } else {
+        s += option + "<|role_end|>";
+    }
+    for (; i < n && i < chat.size(); ++i) {
+        const ChatMessage& m = chat[i];
+        if (m.role == "user")           s += "<role>HUMAN</role>" + m.content + "<|role_end|>";
+        else if (m.role == "assistant") s += "<role>ASSISTANT</role>\n<think></think>" + m.content + "<|role_end|>";
+        else if (m.role == "tool")      s += "<role>OBSERVATION</role>\n<tool_response>\n" + m.content + "\n</tool_response><|role_end|>";
+        else                            s += "<role>SYSTEM</role>" + m.content + "<|role_end|>";
+    }
+    if (generation) s += thinking ? "<role>ASSISTANT</role>\n<think>" : "<role>ASSISTANT</role>\n<think></think>";
+    return s;
 }
 
 llama_sampler* LlmCore::makeSampler(const SamplingParams& sp) const
@@ -441,6 +478,96 @@ llama_sampler* LlmCore::makeSampler(const SamplingParams& sp) const
     llama_sampler_chain_add(chain, llama_sampler_init_temp(sp.temperature));
     llama_sampler_chain_add(chain, llama_sampler_init_dist(sp.seed));
     return chain;
+}
+
+std::vector<llama_token> LlmCore::tokenizeText(const std::string& text) const
+{
+    int n = -llama_tokenize(vocab_, text.c_str(), static_cast<int32_t>(text.size()), nullptr, 0, false, false);
+    if (n <= 0) return {};
+    std::vector<llama_token> tok(static_cast<size_t>(n));
+    if (llama_tokenize(vocab_, text.c_str(), static_cast<int32_t>(text.size()), tok.data(), n, false, false) < 0) return {};
+    return tok;
+}
+
+// Notation des choix d'un nœud de l'arbre de décision (09/12/2026). Pour chaque choix, probabilité que le modèle écrive
+// ses jetons, l'un après l'autre, puis un jeton de fin : le choix est noté en entier (« inc_dec » et « inc_dec_int »
+// commencent pareil ; seul le jeton de fin les sépare). Uniquement l'API générale de llama.cpp : aucun jeton propre à un
+// modèle. Après chaque choix, le cache revient au prompt (retrait simple, ou état récurrent restauré pour un modèle
+// hybride) ; le prompt reste ainsi réutilisable par le nœud suivant.
+bool LlmCore::scoreChoices(const std::vector<std::string>& choices, std::vector<double>& probs, bool& stopped, std::string& err)
+{
+    stopped = false;
+    const int nVocab = llama_vocab_n_tokens(vocab_);
+    const size_t base = cached_.size();
+    const float* l0 = llama_get_logits_ith(ctx_, -1);
+    if (!l0 || base == 0) { err = "Notation des choix : logits indisponibles."; return false; }
+    const std::vector<float> first(l0, l0 + nVocab);       // copié : chaque décodage suivant les remplace
+
+    std::vector<llama_token> eog;
+    for (llama_token t = 0; t < nVocab; ++t) if (llama_vocab_is_eog(vocab_, t)) eog.push_back(t);
+
+    auto logNorm = [nVocab](const float* lg) {              // log de la somme des exp(logits) (stable)
+        float mx = lg[0];
+        for (int i = 1; i < nVocab; ++i) mx = std::max(mx, lg[i]);
+        double s = 0;
+        for (int i = 0; i < nVocab; ++i) s += std::exp(double(lg[i]) - mx);
+        return double(mx) + std::log(s);
+    };
+    auto logEog = [&eog](const float* lg, double z) {
+        if (eog.empty()) return 0.0;                        // aucun jeton de fin connu : fin non notée
+        double mx = -std::numeric_limits<double>::infinity();
+        for (llama_token t : eog) mx = std::max(mx, double(lg[t]));
+        double s = 0;
+        for (llama_token t : eog) s += std::exp(double(lg[t]) - mx);
+        return mx + std::log(s) - z;
+    };
+
+    // Modèle récurrent ou hybride : l'état récurrent ne se raccourcit pas, on le garde pour le remettre après chaque choix.
+    std::vector<uint8_t> state;
+    if (needCheckpoints_) {
+        const size_t size = llama_state_seq_get_size_ext(ctx_, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        state.resize(size);
+        if (size == 0 || llama_state_seq_get_data_ext(ctx_, state.data(), size, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != size) {
+            err = "Notation des choix : état du modèle non sauvegardé.";
+            return false;
+        }
+    }
+    llama_memory_t mem = llama_get_memory(ctx_);
+    auto rewind = [&]() {
+        if (needCheckpoints_ && llama_state_seq_set_data_ext(ctx_, state.data(), state.size(), 0,
+                                                             LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0)
+            return false;
+        return llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(base), -1);
+    };
+
+    const double z0 = logNorm(first.data());
+    std::vector<double> lp(choices.size(), -std::numeric_limits<double>::infinity());
+    for (size_t i = 0; i < choices.size(); ++i) {
+        if (stop_.load()) { stopped = true; break; }
+        std::vector<llama_token> tok = tokenizeText(choices[i]);
+        if (tok.empty()) continue;
+        if (static_cast<int>(base + tok.size()) >= nCtx_ - 1) { err = "Notation des choix : contexte saturé."; forgetCache(); return false; }
+        double s = double(first[static_cast<size_t>(tok[0])]) - z0;
+        for (size_t j = 0; j < tok.size(); ++j) {
+            llama_batch b = llama_batch_get_one(&tok[j], 1);
+            if (llama_decode(ctx_, b) != 0) { err = "Notation des choix : erreur llama_decode."; forgetCache(); return false; }
+            const float* lg = llama_get_logits_ith(ctx_, -1);
+            const double z = logNorm(lg);
+            s += (j + 1 < tok.size()) ? double(lg[tok[j + 1]]) - z : logEog(lg, z);
+        }
+        lp[i] = s;
+        if (!rewind()) { err = "Notation des choix : retour au prompt impossible."; forgetCache(); return false; }
+    }
+    if (stopped) return true;
+
+    // Ramenées à une somme de 1 sur les seuls choix proposés (comme le fait la grammaire).
+    const double mx = *std::max_element(lp.begin(), lp.end());
+    probs.assign(choices.size(), 0.0);
+    if (!std::isfinite(mx)) { err = "Notation des choix : aucun choix lisible."; return false; }
+    double sum = 0;
+    for (size_t i = 0; i < lp.size(); ++i) { probs[i] = std::isfinite(lp[i]) ? std::exp(lp[i] - mx) : 0.0; sum += probs[i]; }
+    for (double& p : probs) p /= sum;
+    return true;
 }
 
 bool LlmCore::decodeTokens(const llama_token* tok, int n, std::string& err)
@@ -548,6 +675,22 @@ bool LlmCore::generate(const std::vector<ChatMessage>& chat, const SamplingParam
 
     // --- 4. Génération ---
     if (onStart) onStart(st);
+    // Choix fermés (arbre de décision) : notation au lieu d'une génération libre.
+    if (!sp.choices.empty()) {
+        t0 = Clock::now();
+        std::vector<double> probs;
+        bool stopped = false;
+        if (!scoreChoices(sp.choices, probs, stopped, err)) return false;
+        st.genMs = msSince(t0);
+        st.stoppedByUser = stopped;
+        if (!stopped) {
+            st.choiceProbs = probs;
+            const size_t best = static_cast<size_t>(std::max_element(probs.begin(), probs.end()) - probs.begin());
+            if (onPiece) onPiece(sp.choices[best]);
+        }
+        if (stats) *stats = st;
+        return true;
+    }
     llama_sampler* smpl = makeSampler(sp);
     std::string pending;
     t0 = Clock::now();

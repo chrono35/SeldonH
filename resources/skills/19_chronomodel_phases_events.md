@@ -1,7 +1,7 @@
 ---
 name: Analyser les phases, les successions et les Events d'un calcul ChronoModel
 description: Begin, End, Duration, Phase Time Range, Transition Range, Gap, hiatus ; tableau synthétique des phases et des Events
-keywords: phase, phases, debut, fin, duree, durees, begin, end, duration, time range, phase time range, succession, successions, hiatus, gap, gap range, transition, transition range, lacune, interruption, tableau, tableau synthetique, synthese, synthetique, recapitulatif, event, events, evenement, evenements, posterior event date, start, table, summary table
+keywords: phase, phases, debut, duree, durees, begin, duration, time range, phase time range, succession, successions, hiatus, gap, gap range, transition, transition range, lacune, interruption, tableau, tableau synthetique, synthese, synthetique, recapitulatif, event, events, evenement, evenements, posterior event date, start, table, summary table, fin de phase, fin de la phase, end of phase
 priority: 25
 ---
 **Les valeurs viennent de SeldonH** : quand des résultats ChronoModel ont été joints (dans cette question ou plus tôt dans la conversation), SeldonH en extrait les valeurs exactes (bloc « [Phases, successions et Events — valeurs exactes …] »). Utilise-les ; ne demande **jamais** à l'utilisateur de les recopier ou d'exporter le fichier s'il les a déjà joints. Si aucun bloc de résultats n'est présent, demande de joindre le fichier `Log_Posterior_Distrib_Stats.html` (onglet Résultats › Log de ChronoModel), pas de saisir les valeurs.

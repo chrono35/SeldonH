@@ -194,6 +194,13 @@ HistoryPanel::HistoryPanel(QWidget* parent) : QWidget(parent)
         connect(sc, &QShortcut::activated, this, askDelete);
     }
     connect(delAllBtn_, &QPushButton::clicked, this, &HistoryPanel::deleteAllRequested);
+    {
+        auto* sc = new QShortcut(QKeySequence(Qt::Key_F2), list_, nullptr, nullptr, Qt::WidgetShortcut);
+        connect(sc, &QShortcut::activated, this, [this] {
+            const QString id = selectedId();
+            if (!id.isEmpty()) emit renameRequested(id);
+        });
+    }
     connect(list_, &QListWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
         QListWidgetItem* it = list_->itemAt(pos);
         if (!it) return;
@@ -202,9 +209,12 @@ HistoryPanel::HistoryPanel(QWidget* parent) : QWidget(parent)
         QMenu menu(this);
         QAction* open = menu.addAction(tr("Ouvrir"));
         open->setEnabled(!busy_);
+        QAction* ren = menu.addAction(tr("Renommer…"));
+        ren->setShortcut(QKeySequence(Qt::Key_F2));
         QAction* del = menu.addAction(tr("Supprimer"));
         QAction* chosen = menu.exec(list_->viewport()->mapToGlobal(pos));
         if (chosen == open) emit openRequested(id);
+        else if (chosen == ren) emit renameRequested(id);
         else if (chosen == del) emit deleteRequested(id);
     });
     rebuild();

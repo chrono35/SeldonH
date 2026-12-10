@@ -58,12 +58,14 @@ Req needs(const QString& process)
     return r;
 }
 
+// Courbes par défaut (Philippe, 08/12/2026) : Paris pour tout — GAL2002sph2014 pour I et D, EurW_2017 pour F (courbe
+// d'intensité européenne réduite à Paris, celle de ChronoModel) ; Bulgarie si la question la nomme.
 QString defaultCurve(char kind, const QString& foldedQuestion)
 {
     const bool bg = foldedQuestion.contains("bulgar");
     if (kind == 'I') return bg ? "bulgaria_i" : "gal2002sph2014_i";
     if (kind == 'D') return bg ? "bulgaria_d" : "gal2002sph2014_d";
-    return bg ? "bulgaria_f" : "gwh2013uni_f";
+    return bg ? "bulgaria_f" : "eurw_2017_f";
 }
 
 // Courbes nommées dans la question (« courbe pour l'inclinaison gal2002sph2014_i, pour l'intensité eurw_2017_f »).
@@ -193,9 +195,10 @@ MethodResult AmMethod::compute(const QJsonObject& p) const
     if (need.F && !(errF > 0.0L)) return MethodResult::failure("l'erreur sur l'intensité (strictement positive) est nécessaire");
 
     const QString qnone;       // pas de texte de question ici : les défauts viennent de l'appelant (JSON)
-    const QString nI = p.value("curve_i").toString(defaultCurve('I', qnone)).toLower();
-    const QString nD = p.value("curve_d").toString(defaultCurve('D', qnone)).toLower();
-    const QString nF = p.value("curve_f").toString(defaultCurve('F', qnone)).toLower();
+    // Nom canonique : casse, extension « .ref » et suffixe de composante indifférents (« GAL2002sph2014 », « EurW_2017_F.ref »).
+    const QString nI = CurveStore::canonical(id(), p.value("curve_i").toString(defaultCurve('I', qnone)), QLatin1Char('I'));
+    const QString nD = CurveStore::canonical(id(), p.value("curve_d").toString(defaultCurve('D', qnone)), QLatin1Char('D'));
+    const QString nF = CurveStore::canonical(id(), p.value("curve_f").toString(defaultCurve('F', qnone)), QLatin1Char('F'));
 
     const RefCurve *cI = nullptr, *cD = nullptr, *cF = nullptr;
     auto load = [&](const QString& n, const RefCurve*& dst, const char* what) -> QString {
@@ -269,9 +272,9 @@ QStringList AmMethod::referenceCurves(const QJsonObject& p) const
     const QString proc = p.value("process").toString().toUpper();
     const QString qnone;
     QStringList out;
-    if (proc.contains('I')) out << QStringLiteral("I|am|") + p.value("curve_i").toString(defaultCurve('I', qnone)).toLower();
-    if (proc.contains('D')) out << QStringLiteral("D|am|") + p.value("curve_d").toString(defaultCurve('D', qnone)).toLower();
-    if (proc.contains('F')) out << QStringLiteral("F|am|") + p.value("curve_f").toString(defaultCurve('F', qnone)).toLower();
+    if (proc.contains('I')) out << QStringLiteral("I|am|") + CurveStore::canonical(id(), p.value("curve_i").toString(defaultCurve('I', qnone)), QLatin1Char('I'));
+    if (proc.contains('D')) out << QStringLiteral("D|am|") + CurveStore::canonical(id(), p.value("curve_d").toString(defaultCurve('D', qnone)), QLatin1Char('D'));
+    if (proc.contains('F')) out << QStringLiteral("F|am|") + CurveStore::canonical(id(), p.value("curve_f").toString(defaultCurve('F', qnone)), QLatin1Char('F'));
     return out;
 }
 
@@ -284,7 +287,20 @@ QString AmMethod::describe(const QJsonObject& p) const
     if (proc.contains('D')) parts << QStringLiteral("D = %1°").arg(n(p.value("dec").toDouble()));
     if (proc.contains('F')) parts << QStringLiteral("F = %1 ± %2 µT").arg(n(p.value("field").toDouble()), n(p.value("error_f").toDouble()));
     if (proc.contains('I') || proc.contains('D')) parts << QStringLiteral("α95 = %1°").arg(n(p.value("alpha95").toDouble()));
-    return QStringLiteral("Archéomagnétisme (%1) : %2").arg(proc, parts.join(", "));
+    // Modèle de calcul affiché (02/12/2026) : même vraisemblance que PluginMag (ChronoModel) ; références de la thèse de
+    // Komlan Noukpoapé (2024, Université Bordeaux-Montaigne) : MCD §1.2, MCV §1.4 (IDF), §1.5 (IF).
+    QString model;
+    const int steps = p.value("integration_steps").toInt(500);
+    if (proc == QLatin1String("IF"))
+        model = QStringLiteral("modèle MCV sans déclinaison, calibration vectorielle I-F (Komlan Noukpoapé, 2024), %1 pas d'intégration").arg(steps);
+    else if (proc == QLatin1String("IDF"))
+        model = QStringLiteral("modèle MCV, calibration vectorielle I-D-F (Komlan Noukpoapé, 2024), %1 pas d'intégration").arg(steps);
+    else if (proc == QLatin1String("ID"))
+        model = QStringLiteral("modèle MCD, calibration directionnelle I-D (Lanos, 2004 ; Komlan Noukpoapé, 2024), %1 pas d'intégration").arg(steps);
+    else
+        model = QStringLiteral("calibration individuelle de %1 (loi normale, erreur de la courbe ajoutée)")
+                    .arg(proc == QLatin1String("F") ? QStringLiteral("l'intensité") : QStringLiteral("l'inclinaison"));
+    return QStringLiteral("Archéomagnétisme (%1) : %2 — %3").arg(proc, parts.join(", "), model);
 }
 
 } // namespace seldon

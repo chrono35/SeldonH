@@ -254,7 +254,10 @@ QJsonObject McpServer::callTool(const QString& name, const QJsonObject& argument
             if (!f.open(QIODevice::ReadOnly))
                 return failure(QStringLiteral("Impossible de lire le tableau « %1 » : %2.").arg(file, f.errorString()));
             QString err;
-            const datatable::Table t = datatable::parseText(QString::fromUtf8(f.readAll()), QFileInfo(file).fileName(), &err);
+            const QString content = QString::fromUtf8(f.readAll());
+            // Fichier au format d'import CSV de ChronoModel (« Event;Gauss;nom;… ») d'abord, sinon tableau ordinaire.
+            datatable::Table t = datatable::parseChronoModelCsv(content, QFileInfo(file).fileName());
+            if (!t.isValid()) t = datatable::parseText(content, QFileInfo(file).fileName(), &err);
             if (!t.isValid()) return failure(QStringLiteral("« %1 » n'est pas un tableau de datations lisible : %2.").arg(file, err));
             datatable::setCurrent(t);
             tableDigest = datatable::digest(t, 6000);
@@ -294,6 +297,13 @@ QJsonObject McpServer::callTool(const QString& name, const QJsonObject& argument
         if (action.isEmpty() || action == QLatin1String("extract")) {
             const datatable::Selection sel = datatable::select(datatable::current(), args);
             if (sel.error.isEmpty()) text += QStringLiteral("\nLignes sélectionnées (CSV, « ; ») :\n") + datatable::toCsv(datatable::current(), sel.rows);
+        }
+        if (action == QLatin1String("chronomodel_csv") || action == QLatin1String("csv") || action == QLatin1String("csv_chronomodel")) {
+            const datatable::Selection sel = datatable::select(datatable::current(), args);
+            if (sel.error.isEmpty())
+                text += QStringLiteral("\nFichier d'import CSV de ChronoModel (à enregistrer tel quel en .csv, UTF-8) :\n")
+                        + datatable::toChronoModelCsv(datatable::current(), sel.rows, args.value("event").toString(),
+                                                      args.value("group_by").toString(), args.value("separator").toString()).text;
         }
         if (!r.run.chrSpec.isEmpty())
             text += QStringLiteral("\nSpécification du modèle (bloc chronomodel de SeldonH, à enregistrer dans l'application) :\n")

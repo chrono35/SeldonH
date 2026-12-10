@@ -17,3 +17,5 @@ priority: 5
 - erreur de la moyenne = 1 / √(Σ w_i)
 
 **Test de cohérence (Ward et Wilson)** : T = Σ w_i·(a_i − moyenne)². Sous l'hypothèse « même événement », T suit un χ² à n−1 degrés de liberté. Seuils à 5 % : n=2 → 3,84 ; n=3 → 5,99 ; n=4 → 7,81 ; n=5 → 9,49 ; n=6 → 11,07. Si T dépasse le seuil, les dates ne sont pas statistiquement compatibles : ne pas les combiner sans examiner le contexte.
+
+**Résultat calibré demandé en BP** : si l'utilisateur demande des âges en **BP** pour un résultat calibré : BP = 1950 − année calendaire (−1898 → 3848 cal BP) ; écris « cal BP » pour un âge calibré afin de ne pas le confondre avec un âge radiocarbone conventionnel, et ne convertis que les valeurs d'un bloc de résultat, sans en recalculer d'autres.

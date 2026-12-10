@@ -59,6 +59,7 @@ namespace {
 constexpr int kMaxText = 20000;          // caractères de print()
 constexpr int kMaxRows = 10000;          // lignes d'un tableau résultat
 constexpr int kMaxTables = 8;
+constexpr int kMaxPlots = 8;           // graphiques d'un programme
 constexpr int kPromptBudget = 6000;      // caractères des résultats envoyés au modèle
 constexpr int kShownRows = 300;          // lignes affichées dans la fiche (toutes dans l'export CSV)
 
@@ -152,6 +153,7 @@ public:
         if (lines.isEmpty()) { engine->throwError(QStringLiteral("seldon.calc : formule vide")); return {}; }
         const Calculator::Line& l = lines.last();
         if (!l.ok) { engine->throwError(QStringLiteral("seldon.calc(« %1 ») : %2").arg(expr, l.error)); return {}; }
+        if (!l.plot.isEmpty()) addPlot(l.plot);           // seldon.calc("hist([…])") : le graphique n'est plus perdu
         if (l.parts.isEmpty() && l.uncertainty == 0.0) return QJSValue(l.value);
         QJSValue o = engine->newObject();
         o.setProperty(QStringLiteral("value"), l.value);
@@ -215,6 +217,59 @@ public:
         return o;
     }
 
+    // Graphiques (02/12/2026) : mêmes tracés que la calculatrice (hist, courbe, nuage, boxplot), sur des valeurs lues dans
+    // « table » par le programme (le modèle ne recopie pas les données). Options : objet JavaScript facultatif.
+    //   seldon.hist(valeurs, { n: 8 } | { h: 2 }, min, max, titre | title, x | xlabel)  → effectifs par classe
+    //   seldon.courbe(x, y [, ey] [, options]), seldon.nuage(x, y [, options])        → nombre de points
+    //   seldon.boxplot([a, b, …] [, { noms: ["A", "B"], titre }])                       → médianes
+    Q_INVOKABLE QJSValue hist(const QJSValue& values, const QJSValue& opts = QJSValue())
+    {
+        if (!values.isArray()) { engine->throwError(QStringLiteral("seldon.hist : la première donnée doit être une liste de valeurs")); return {}; }
+        QString e = QStringLiteral("hist(") + listText(values);
+        if (opts.isNumber()) e += QStringLiteral("; n = %1").arg(num(opts.toNumber()));    // seldon.hist(v, 8)
+        for (const char* k : { "n", "h", "min", "max" }) {
+            const QJSValue v = opts.isObject() ? opts.property(QString::fromLatin1(k)) : QJSValue();
+            if (v.isNumber()) e += QStringLiteral("; %1 = %2").arg(QString::fromLatin1(k), num(v.toNumber()));
+        }
+        return graph(QStringLiteral("seldon.hist"), e + QLatin1Char(')'), opts, QStringLiteral("Histogramme"), QStringLiteral("Effectif"));
+    }
+    Q_INVOKABLE QJSValue courbe(const QJSValue& x, const QJSValue& y, const QJSValue& c = QJSValue(), const QJSValue& d = QJSValue())
+    {
+        return xy(QStringLiteral("courbe"), x, y, c, d);
+    }
+    Q_INVOKABLE QJSValue nuage(const QJSValue& x, const QJSValue& y, const QJSValue& c = QJSValue(), const QJSValue& d = QJSValue())
+    {
+        return xy(QStringLiteral("nuage"), x, y, c, d);
+    }
+    Q_INVOKABLE QJSValue boxplot(const QJSValue& groups, const QJSValue& opts = QJSValue())
+    {
+        if (!groups.isArray()) { engine->throwError(QStringLiteral("seldon.boxplot : donne une liste de listes de valeurs, ex. seldon.boxplot([a, b])")); return {}; }
+        const int n = groups.property(QStringLiteral("length")).toInt();
+        QStringList parts;
+        if (n > 0 && !groups.property(0u).isArray()) parts << listText(groups);      // une seule liste
+        else for (int i = 0; i < n; ++i) parts << listText(groups.property(quint32(i)));
+        if (parts.isEmpty()) { engine->throwError(QStringLiteral("seldon.boxplot : aucune liste")); return {}; }
+        QJSValue r = graph(QStringLiteral("seldon.boxplot"), QStringLiteral("boxplot(%1)").arg(parts.join(QStringLiteral("; "))), opts,
+                           QStringLiteral("Boîtes à moustaches"), QString());
+        // Noms des boîtes donnés par le programme (sinon « série 1 », « série 2 »… de la calculatrice).
+        const QJSValue names = opts.isObject() ? (opts.hasProperty(QStringLiteral("noms")) ? opts.property(QStringLiteral("noms"))
+                                                                                          : opts.property(QStringLiteral("names")))
+                                               : QJSValue();
+        if (names.isArray() && !out->plots.isEmpty()) {
+            QJsonObject pl = out->plots.last();
+            QJsonArray boxes = pl.value("boxes").toArray();
+            const int m = names.property(QStringLiteral("length")).toInt();
+            for (int i = 0; i < boxes.size() && i < m; ++i) {
+                QJsonObject bx = boxes[i].toObject();
+                bx["name"] = names.property(quint32(i)).toString();
+                boxes[i] = bx;
+            }
+            pl["boxes"] = boxes;
+            out->plots.last() = pl;
+        }
+        return r;
+    }
+
     Q_INVOKABLE void seed(double s) { rng_.seed(std::uint64_t(std::llround(std::abs(s)))); }
     Q_INVOKABLE double random() { return std::uniform_real_distribution<double>(0.0, 1.0)(rng_); }
     Q_INVOKABLE double normal(double m = 0.0, double s = 1.0) { return std::normal_distribution<double>(m, s)(rng_); }
@@ -242,6 +297,77 @@ public:
     }
 
 private:
+    static QString num(double v) { return QString::number(v, 'g', 15); }
+
+    // Liste JavaScript → liste de la calculatrice « [1.5; 2; …] » ; null, textes et non-nombres ignorés.
+    QString listText(const QJSValue& v) const
+    {
+        QStringList items;
+        for (double d : numbers(v)) if (std::isfinite(d)) items << num(d);
+        return QLatin1Char('[') + items.join(QStringLiteral("; ")) + QLatin1Char(']');
+    }
+
+    void addPlot(const QJsonObject& p)
+    {
+        if (out->plots.size() >= kMaxPlots) { out->truncated = true; return; }
+        out->plots << p;
+    }
+
+    // Évalue la formule de graphique, garde le tracé (titre et libellés donnés par le programme) et rend le résultat
+    // (effectifs, médianes, nombre de points).
+    QJSValue graph(const QString& who, const QString& expr, const QJSValue& opts, const QString& defTitle, const QString& ylabelDefault)
+    {
+        Calculator c;
+        const QVector<Calculator::Line> lines = c.evaluate(expr);
+        if (lines.isEmpty() || !lines.last().ok) {
+            engine->throwError(QStringLiteral("%1 : %2").arg(who, lines.isEmpty() ? QStringLiteral("aucun résultat") : lines.last().error));
+            return {};
+        }
+        const Calculator::Line& l = lines.last();
+        QJsonObject pl = l.plot;
+        auto opt = [&](const char* a, const char* b) {
+            if (!opts.isObject()) return QString();
+            for (const char* k : { a, b }) {
+                if (!k) continue;
+                const QJSValue v = opts.property(QString::fromLatin1(k));
+                if (v.isString() && !v.toString().trimmed().isEmpty()) return v.toString().trimmed();
+            }
+            return QString();
+        };
+        const QString title = opt("titre", "title"), xl = opt("x", "xlabel"), yl = opt("y", "ylabel");
+        if (!title.isEmpty()) pl["title"] = title;
+        else if (!xl.isEmpty()) pl["title"] = QStringLiteral("%1 (%2)").arg(defTitle, xl);
+        else pl["title"] = defTitle;
+        // Libellés de la calculatrice tirés du texte de la formule (« valeurs », « x ») : remplacés s'ils sont donnés.
+        if (!xl.isEmpty()) pl["xlabel"] = xl;
+        if (!yl.isEmpty()) pl["ylabel"] = yl;
+        else if (!ylabelDefault.isEmpty() && !pl.contains("ylabel")) pl["ylabel"] = ylabelDefault;
+        if (!pl.isEmpty()) addPlot(pl);
+        if (!l.details.isEmpty()) _print(QStringLiteral("%1 : %2").arg(who, l.details));
+        if (l.isMatrix()) {
+            QJSValue a = engine->newArray(uint(l.matrix.size()));
+            for (int i = 0; i < l.matrix.size(); ++i) a.setProperty(quint32(i), l.matrix[i]);
+            return a;
+        }
+        return QJSValue(l.value);
+    }
+
+    // courbe / nuage : (x, y), (x, y, ey), (x, y, ex, ey), chacun suivi d'un objet d'options facultatif.
+    QJSValue xy(const QString& f, const QJSValue& x, const QJSValue& y, const QJSValue& c, const QJSValue& d)
+    {
+        const QString who = QStringLiteral("seldon.") + f;
+        if (!x.isArray() || !y.isArray()) { engine->throwError(QStringLiteral("%1 : x et y doivent être des listes").arg(who)); return {}; }
+        QString e = QStringLiteral("%1(%2; %3").arg(f, listText(x), listText(y));
+        QJSValue opts;
+        auto err = [&](const QJSValue& v) { return v.isArray() ? listText(v) : num(v.toNumber()); };
+        const bool cIsErr = c.isArray() || c.isNumber(), dIsErr = d.isArray() || d.isNumber();
+        if (cIsErr && dIsErr) { e += QStringLiteral("; %1; %2").arg(err(c), err(d)); }
+        else if (cIsErr) { e += QStringLiteral("; %1").arg(err(c)); opts = d; }
+        else opts = c;
+        if (f == QLatin1String("nuage") && (cIsErr || dIsErr)) e = QStringLiteral("courbe") + e.mid(f.size());   // points + erreurs
+        return graph(who, e + QLatin1Char(')'), opts, f == QLatin1String("nuage") ? QStringLiteral("Nuage de points") : QStringLiteral("Courbe"), QString());
+    }
+
     Calculator calc_;
     std::mt19937_64 rng_{ 1 };
 };
@@ -496,7 +622,7 @@ Output run(const QString& code, const Input* inPtr, int timeoutMs)
         return out;
     }
     // Valeur de la dernière instruction, si rien n'a été affiché (« table.rows.length »).
-    if (out.text.isEmpty() && out.tables.isEmpty() && !r.isUndefined() && !r.isNull()) {
+    if (out.text.isEmpty() && out.tables.isEmpty() && out.plots.isEmpty() && !r.isUndefined() && !r.isNull()) {
         const QJSValue j = engine.evaluate(QStringLiteral("(function(v){ return typeof v === 'object' ? JSON.stringify(v) : String(v); })")).call({ r });
         out.text = j.toString() + QLatin1Char('\n');
     }
@@ -526,6 +652,7 @@ RunOutcome outcome(const QJsonObject& request, DateFormat /*fmt*/)
     QVector<rscript::Figure> figures;
     bool truncated = false;
     int ms = 0;
+    int jsPlots = 0;
     if (code.trimmed().isEmpty()) {
         o.error = QStringLiteral("programme absent : clé « code »");
     } else if (isR) {
@@ -539,6 +666,8 @@ RunOutcome outcome(const QJsonObject& request, DateFormat /*fmt*/)
     } else {
         const Output r = run(code, &in);
         ok = r.ok; text = r.text; tables = r.tables; truncated = r.truncated; ms = r.ms;
+        o.extraPlots += r.plots;         // seldon.hist, courbe, nuage, boxplot : dans le panneau de graphiques
+        jsPlots = int(r.plots.size());
         if (!r.ok) o.error = r.error;
     }
     // Ce qui a été produit est montré, même après une erreur R (sorties avant l'erreur).
@@ -572,10 +701,15 @@ RunOutcome outcome(const QJsonObject& request, DateFormat /*fmt*/)
                     .arg(figures.size()).arg(figures.size() > 1 ? QStringLiteral("s") : QString());
         p += QStringLiteral("Figures produites : %1, affichées à l'utilisateur (tu ne les vois pas : ne les décris pas).\n").arg(figures.size());
     }
-    if (ok && text.trimmed().isEmpty() && tables.isEmpty() && figures.isEmpty()) {
+    if (jsPlots > 0) {
+        html += QStringLiteral("<p>📈 %1 graphique(s), affiché(s) dans le panneau de graphiques.</p>").arg(jsPlots);
+        p += QStringLiteral("Graphiques produits : %1, affichés à l'utilisateur dans le panneau de graphiques (tu ne les vois pas : "
+                            "ne les décris pas, ne les retrace pas).\n").arg(jsPlots);
+    }
+    if (ok && text.trimmed().isEmpty() && tables.isEmpty() && figures.isEmpty() && jsPlots == 0) {
         html += QStringLiteral("<p><i>Le programme s'est exécuté sans rien afficher.</i></p>");
         p += isR ? QStringLiteral("(le programme n'a rien affiché : il faut cat(), print(), seldon_show() ou un graphique)\n")
-                 : QStringLiteral("(le programme n'a rien affiché : il faut print() ou show())\n");
+                 : QStringLiteral("(le programme n'a rien affiché : il faut print(), show() ou un graphique seldon.hist…)\n");
     }
     if (!warnings.trimmed().isEmpty()) {
         html += QStringLiteral("<p><small>Messages de R :</small></p><pre><small>%1</small></pre>").arg(warnings.trimmed().toHtmlEscaped());

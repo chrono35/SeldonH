@@ -127,12 +127,13 @@ QList<SkillMatch> SkillManager::select(const QString& question, int maxChars, co
                                        const QStringList& pinned, QStringList* dropped) const
 {
     const QString q = normalize(question);
-    const QSet<QString> qWords = [&] {
-        QSet<QString> w;
-        for (const QString& x : q.split(QRegularExpression("[^a-z0-9]+"), Qt::SkipEmptyParts))
-            if (x.size() > 3) w.insert(x);
-        return w;
-    }();
+    // Mots de la question : ceux de plus de 3 lettres comptent aussi pour le titre et la description ; les mots courts
+    // (« 14c », « bp », « tl », « hpd », « ess », « csv ») ne servent qu'aux mots-clés courts, en mot entier exact.
+    QSet<QString> qWords, qShort;
+    for (const QString& x : q.split(QRegularExpression("[^a-z0-9]+"), Qt::SkipEmptyParts)) {
+        if (x.size() > 3) qWords.insert(x);
+        else if (x.size() >= 2) qShort.insert(x);
+    }
 
     QList<SkillMatch> scored;
     for (const Skill& s : skills_) {
@@ -144,6 +145,8 @@ QList<SkillMatch> SkillManager::select(const QString& question, int maxChars, co
         for (const QString& k : s.keywords) {
             if (k.contains(' ')) { if (startsWord(q, k)) score += 4; }
             else if (qWords.contains(k)) score += 3;
+            else if (k.size() <= 3 && qShort.contains(k)) score += 3;   // mot-clé court : mot entier seulement (02/12/2026 :
+                                                                          // « 14c », « hpd », « ess » ne trouvaient jamais leur fiche)
             else if (k.size() > 4 && startsWord(q, k)) score += 2;     // préfixe / pluriel
         }
         if (score == 0) continue;                                   // aucun mot-clé : la description seule ne suffit pas

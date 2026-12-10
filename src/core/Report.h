@@ -31,8 +31,9 @@ SPDX-License-Identifier: GPL-3.0-or-later
 //     fiches de résultats de SeldonH (valeurs exactes), modèles ChronoModel préparés, figures, avertissements ;
 //   - une SYNTHÈSE rédigée par le modèle de langage (facultative), étiquetée comme telle ; ses nombres sont contrôlés par
 //     provenance::unsourcedNumbers contre le texte qu'il a reçu (promptFor), et les écarts listés dans le rapport.
-// Les réponses de l'assistant ne sont pas recopiées dans le déroulé (l'export de la conversation les garde) : elles ne
-// servent qu'au prompt de la synthèse.
+// Les réponses de l'assistant ne sont recopiées dans le déroulé que pour les questions sans résultat de SeldonH
+// (interprétation, contexte historique), étiquetées comme commentaire (02/12/2026) ; ailleurs elles ne servent qu'au
+// prompt de la synthèse (l'export de la conversation les garde toutes).
 
 #ifndef SELDON_REPORT_H
 #define SELDON_REPORT_H
@@ -77,7 +78,11 @@ Report collect(const QVector<DisplayItem>& display, const QStringList& answers);
 QString noticeText(const QString& html);
 
 // Message pour le modèle de langage : consignes, puis le déroulé en texte (questions, résultats, modèles, réponses), dans
-// un budget de caractères (les éléments longs sont raccourcis, les questions gardées).
+// un budget de caractères. Pour tenir, les éléments longs sont raccourcis, puis les étapes les plus ANCIENNES réduites à
+// leur question : la fin de la discussion est toujours transmise.
+
+// Synthèse coupée par la limite de tokens : ramenée à la dernière phrase (ou ligne) complète.
+QString trimToLastSentence(const QString& text);
 QString promptFor(const Report& r, int budget);
 
 // Synthèse lue dans la réponse du modèle : blocs de code retirés, espaces superflus enlevés.

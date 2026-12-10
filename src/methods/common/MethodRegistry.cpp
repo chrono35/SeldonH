@@ -156,7 +156,18 @@ QVector<QJsonObject> MethodRegistry::parse(const QString& question) const
 MethodResult MethodRegistry::compute(const QJsonObject& request) const
 {
     const Method* m = byId(request.value("method").toString());
-    if (!m) return MethodResult::failure(QStringLiteral("méthode inconnue : « %1 »").arg(request.value("method").toString()));
+    if (!m) {
+        const QString id = request.value("method").toString();
+        // Prompt réel du 01/12/2026 : {"method":"plot","type":"hist",…} pour « fait l'histogramme » d'un tableau. L'erreur
+        // dit au modèle ce qui existe, pour qu'il se corrige au lieu de recommencer.
+        static const QStringList graphs{ "plot", "hist", "histogram", "histogramme", "graph", "graphique", "boxplot", "scatter", "nuage", "chart" };
+        if (graphs.contains(id.toLower()) || request.value("type").toString().toLower().startsWith(QLatin1String("hist")))
+            return MethodResult::failure(QStringLiteral("méthode inconnue : « %1 ». Un histogramme, un nuage de points ou une boîte à moustaches "
+                                                        "se fait avec la calculatrice ({\"method\":\"expr\",\"expr\":\"hist([…])\"}, valeurs "
+                                                        "recopiées) ou, sur les colonnes d'un tableau, avec un programme JavaScript : "
+                                                        "seldon.hist(table.rows.map(r => r[\"colonne\"]))").arg(id));
+        return MethodResult::failure(QStringLiteral("méthode inconnue : « %1 »").arg(id));
+    }
     return m->compute(request);
 }
 

@@ -1,7 +1,7 @@
 ---
 name: Combinaison, traces MCMC et calibration inverse
 description: Combiner des datations d'une même date (Combine), calculer durées et dates sur les traces MCMC de ChronoModel, mesure attendue pour une date (calibration inverse)
-keywords: combine, combiner, combinaison, combinaisons, combined, combination, ward, wilson, produit des vraisemblances, traces, trace, chaines, chain_all, chain_all_events, chain_all_phases, duree, durees, duree de phase, duree entre, ecart entre, entre deux events, date entre, debut de phase, fin de phase, posterieur, anterieur, calibration inverse, inverse, age 14c attendu, age radiocarbone attendu, mesure attendue, inclinaison attendue, quel age 14c, plateau
+keywords: combine, combiner, combinaison, combinaisons, combined, combination, ward, wilson, produit des vraisemblances, traces, chaines, chain_all, chain_all_events, chain_all_phases, duree, durees, duree de phase, duree entre, ecart entre, entre deux events, date entre, debut de phase, fin de phase, posterieur, anterieur, calibration inverse, inverse, age 14c attendu, age radiocarbone attendu, mesure attendue, inclinaison attendue, quel age 14c, plateau
 priority: 9
 ---
 Ces calculs sont faits par SeldonH : écris un bloc de code « calcul » (JSON) ou appelle l'outil indiqué (modèle distant). N'invente aucune valeur.

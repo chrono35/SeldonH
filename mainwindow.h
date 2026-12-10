@@ -45,6 +45,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
 #include "src/core/ConversationStore.h"
 #include "src/core/Report.h"
 #include "src/core/Suggestions.h"
+#include "src/core/Geocoder.h"
+#include "src/core/StaticMap.h"
 #include "src/llm/LlmEngine.h"
 #include "src/llm/RemoteApi.h"
 #include "src/llm/ToolsProbe.h"
@@ -124,6 +126,7 @@ private slots:
     void saveCurrent();                         // enregistre la conversation affichée (si l'historique est activé)
     void openConversation(const QString& id);
     void deleteConversation(const QString& id);
+    void renameConversation(const QString& id = QString());   // vide : conversation affichée
     void deleteAllConversations();
     void setHistoryVisible(bool on);
 
@@ -150,6 +153,8 @@ private:
         bool        levelEstimate = false;  // relation entre niveaux du modèle calculée par SeldonH : pas de nouveau modèle
         QString     curveType;              // modèle en mode courbe (chemin de l'arbre) : vector, spherical, univariate…
         QJsonArray  scripts;                // programmes exécutés pendant ce tour : {code, origine, date, erreur} (export du prompt)
+        bool        builtNow = false;       // prompt construit pendant cette session (non enregistré) : une relance peut le
+                                            // renvoyer tel quel ; sinon la question est analysée de nouveau (relaunchTurn)
     };
     QVector<QJsonObject> turnRuns_;
     bool turnHasResults_ = false;       // journaux de ChronoModel joints à la question en cours     // demandes calculées par SeldonH pendant le tour en cours (pour les suites)
@@ -160,10 +165,42 @@ private:
     bool helpTurn() const;
     QString curvesListHtml(QString* plain = nullptr) const;  // liste complète des courbes de référence (menu, question)                                  // la question en cours porte sur l'utilisation de SeldonH
     bool calcBlockAllowed() const;
+    // Actions immédiates de sendMessage, sans modèle de langage (vrai : le tour est terminé).
+    bool handleHelpCommand();
+    void applyRetryCommand();
+    bool handleCalculatorOnly();
+    bool handleDrawRequest(bool* drawRequested);
+    // Aiguillage en ombre : chemin de l'arbre complet par les seuls détecteurs, comparé aux fiches jointes (export du prompt).
+    QJsonObject shadowRouteFor(const QString& q, const QString& qk, const QStringList& earlierQs, int resultsFocus,
+                               bool modelFollowUp, const QList<seldon::SkillMatch>& matches) const;
+    // Choix des fiches de compétences d'un tour (sorti de sendMessage, 02/12/2026).
+    struct SkillPlan {
+        QStringList pinned;              // fiches imposées
+        QStringList exclude;             // fiches écartées de la sélection par mots-clés
+        bool stratDating = false;        // dates reliées par la stratigraphie (réponse par un modèle ChronoModel)
+        int  resultsFocus = 0;           // question sur les résultats de ChronoModel (chronoresults::focusOf)
+        bool modelFollowUp = false;      // un modèle a déjà été produit dans la conversation
+        bool helpQuestion = false;       // question sur l'utilisation de SeldonH
+        QVector<QJsonObject> levelRel;   // relation entre niveaux du modèle de la conversation, calculée par SeldonH
+        QStringList levelNames;
+        bool levelPosterior = false;
+    };
+    SkillPlan planSkills(const QString& q, const QString& qk, const QString& earlier, const QStringList& earlierQs,
+                         const QStringList& cited, bool modelRequest, bool tableOnly, bool treeUsed, const QString& turnCurve) const;
     bool startTree(const QString& q, const QString& qk, const QStringList& earlierQs);  // vrai : aiguillage lancé (réponse différée)
     void treeAskOrder();                                     // courbe âge-profondeur sans ordre écrit : question à l'utilisateur
     void treeStep();                                         // nœud courant : détecteur de SeldonH, sinon question au modèle
-    bool treeApply(const QString& choice, bool bySeldon);    // vrai : nœud suivant ; faux : feuille atteinte (treeFinish appelé)
+    // by : « SeldonH » (détecteur), « modele » (modèle de langage, prob = son pourcentage) ou « utilisateur ».
+    bool treeApply(const QString& choice, const QString& by, double prob = -1);   // vrai : nœud suivant ; faux : feuille atteinte (treeFinish appelé)
+    void treeAskChoice(const std::vector<double>& probs);    // le modèle hésite : la question du nœud est posée à l'utilisateur
+    void treeChosen(const QString& node, const QString& choice);   // réponse cliquée par l'utilisateur : l'aiguillage reprend
+    // Coordonnées des lieux par OpenStreetMap (09/12/2026)
+    bool handleGeoRequest();                                 // « coordonnées de Bibracte » : fiche de SeldonH, sans modèle de langage
+    bool startGeoSites(const QStringList& sites);            // archéomagnétisme : lieux cherchés avant la question au modèle
+    void offerGeoContact(const QStringList& places);         // plus de 50 lieux à chercher : adresse e-mail proposée (facultatif)
+    void onGeoFinished(const QHash<QString, QVector<seldon::geo::Place>>& results, const QStringList& errors);
+    QString geoHtml(const QStringList& queries, const QHash<QString, QVector<seldon::geo::Place>>& results,
+                    const QStringList& errors, bool forSite) const;
     void treeFinish(bool abort = false);                     // fin de l'aiguillage : sendMessage reprend (ou arrêt demandé)
     void onClassified(const seldon::GenStats& st, bool failed);
     QString treeDetector(const QString& node) const;         // réponse sûre de SeldonH à un nœud, sans le modèle (vide sinon)                          // un bloc calcul de la réponse en cours sera exécuté (boucle d'agent)
@@ -206,7 +243,9 @@ private:
     // Instantané de ce qui est envoyé au modèle : date, version, moteur, paramètres d'échantillonnage, messages (renvois).
     QJsonObject promptSnapshot(const QJsonArray& messages, const seldon::SamplingParams& sp) const;
     // Messages complets d'un instantané (renvois remplacés par le texte des tours).
-    QJsonArray expandPromptMessages(const QJsonArray& messages) const;
+    // forTurn : tour dont le prompt est exporté ; son message utilisateur est le texte complet envoyé (connaissances,
+    // résumé du tableau), les tours précédents la version d'historique. -1 : le dernier tour.
+    QJsonArray expandPromptMessages(const QJsonArray& messages, int forTurn = -1) const;
     void relaunchTurn(int turn);          // « ↻ Relancer » : redemande la question de ce tour, avec le même prompt
     void exportPrompt(int turn);          // « Exporter le prompt » : JSON (reproductibilité) ou Markdown (lecture)
     // Ce qu'a donné l'utilisateur dans la conversation : ses questions et le texte de ses fichiers joints (vérification
@@ -298,7 +337,13 @@ private:
     QSplitter*           inputSplitter_ = nullptr;      // [conversation | saisie], saisie redimensionnable
     QToolButton*         newConvBtn_ = nullptr;         // barre de titre : nouvelle conversation
     QLabel*              convTitle_ = nullptr;          // barre de titre : titre de la conversation en cours
+    QToolButton*         renameBtn_ = nullptr;          // barre de titre : renommer la conversation (aussi : double-clic sur le titre)
+    QString              convCustomTitle_;              // titre choisi par l'utilisateur ; vide = première question
     void updateConvTitle();
+    QString askConversationTitle(const QString& current, bool custom);   // boîte de saisie ; renvoie « \x01 » si annulé
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
+private:
     seldon::ConversationStore store_{ seldon::ConversationStore::defaultDir() };
     QVector<seldon::ConversationInfo> historyItems_;
     QString              convId_;              // vide tant que rien n'a été demandé
@@ -372,11 +417,24 @@ private:
         QVector<seldon::suggest::ToDate> toDate;
     } measurePending_;
     bool                 treeDone_ = false;      // aiguillage terminé : sendMessage reprend avec ses réponses
+    bool                 treePending_ = false;   // aiguillage en attente d'une réponse de l'utilisateur (treeAskChoice)
+    bool                 treeUserShown_ = false; // question de l'utilisateur déjà affichée (avant la question de SeldonH)
+    // Recherche de lieux (OpenStreetMap) : directe (fiche seule) ou avant la question au modèle (archéomagnétisme).
+    seldon::geo::Geocoder* geo_ = nullptr;
+    enum class GeoMode { None, Direct, Site } geoMode_ = GeoMode::None;
+    QStringList          geoQueries_;            // lieux cherchés
+    bool                 geoDone_ = false;       // lieux cherchés pour geoQuestion_ : sendMessage reprend
+    QString              geoInput_, geoQuestion_;   // zone de saisie et question (q) en attente
+    QString              geoContext_;            // coordonnées (ou leur absence) pour le modèle de langage
+    QString              geoNoticeHtml_;         // fiche des coordonnées, affichée sous la question
+    seldon::geo::StaticMap* map_ = nullptr;       // carte statique d'une demande directe (panneau des graphiques)
+    QString              mapConv_, mapTitle_;    // conversation et titre de la carte en cours de chargement
     QString              treeInput_, treeQuestion_, treeQk_, treeNode_, classRaw_;
     QStringList          treeEarlier_;           // questions précédentes de la conversation
     QStringList          treeShown_;             // chemin pour l'utilisateur (« courbe : non › stratigraphie : oui »)
     QJsonArray           treeTrace_;             // chemin détaillé, gardé dans l'export du prompt
     QJsonArray           treeTraceForPrompt_;
+    QJsonObject          shadowRoute_;           // aiguillage en ombre du tour (chemin par les détecteurs seuls ; export du prompt)
     QVector<QPair<QString, QString>> treePath_;  // (nœud, choix) de la racine à la feuille
     QStringList          treeSkills_;            // fiches du chemin (« ajoute » et feuille)
     QJsonObject          treeParams_;            // paramètres de la feuille (« courbe », « strati »)   // marche à suivre d'un modèle déjà montrée dans la conversation (ensuite : rappel court)             // demandes déjà exécutées pour la question en cours (JSON compact) : pas de doublon

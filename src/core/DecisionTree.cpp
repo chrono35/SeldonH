@@ -28,6 +28,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "DecisionTree.h"
 
+#include <algorithm>
+
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -87,6 +89,14 @@ bool Tree::load(const QByteArray& json, QString* error)
             // Choix sans « suite » ni « feuille » : signalé par validate().
             if (c.next.isEmpty() && !jc.contains("feuille")) c.leaf.params.insert(QStringLiteral("_sans_feuille"), true);
             n.choices.append(c);
+        }
+        for (const QJsonValue& v : jn.value("detecteurs").toArray()) {
+            const QJsonObject jr = v.toObject();
+            Rule r;
+            r.predicate = jr.value("si").toString();
+            r.value = jr.value("valeur").toString();
+            r.choice = jr.value("choix").toString();
+            n.rules.append(r);
         }
         order_ << n.id;
         nodes_.insert(n.id, n);
@@ -275,6 +285,20 @@ bool deniesStratigraphy(const QString& text)
     return re.match(folded(text)).hasMatch();
 }
 
+bool inDoubt(const Node& n, const std::vector<double>& probs, int thresholdPercent)
+{
+    if (thresholdPercent <= 0 || probs.empty() || probs.size() != static_cast<size_t>(n.choices.size())) return false;
+    return *std::max_element(probs.begin(), probs.end()) < thresholdPercent / 100.0;
+}
+
+std::vector<int> byProbability(const std::vector<double>& probs)
+{
+    std::vector<int> order(probs.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = static_cast<int>(i);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return probs[static_cast<size_t>(a)] > probs[static_cast<size_t>(b)]; });
+    return order;
+}
+
 QString grammarFor(const Node& n)
 {
     QStringList alts;
@@ -325,6 +349,98 @@ QString parseAnswer(const Node& n, const QString& answer)
         }
     }
     return found;
+}
+
+// --- Détecteurs ---------------------------------------------------------------------------------------------------------
+
+bool Context::passedBy(const QString& node, const QString& choice) const
+{
+    for (const auto& p : path)
+        if (p.first == node && p.second == choice) return true;
+    return false;
+}
+
+namespace {
+QHash<QString, Predicate>& predicates() { static QHash<QString, Predicate> h; return h; }
+QHash<QString, ValueDetector>& values() { static QHash<QString, ValueDetector> h; return h; }
+} // namespace
+
+void registerPredicate(const QString& name, Predicate p) { predicates().insert(name, std::move(p)); }
+void registerValue(const QString& name, ValueDetector d) { values().insert(name, std::move(d)); }
+
+QStringList registeredDetectors()
+{
+    QStringList out = predicates().keys() + values().keys();
+    out.sort();
+    return out;
+}
+
+QString detect(const Node& n, const Context& c)
+{
+    for (const Rule& r : n.rules) {
+        if (!r.predicate.isEmpty()) {
+            const auto it = predicates().constFind(r.predicate);
+            if (it != predicates().constEnd() && (*it)(c)) return r.choice;
+        } else if (!r.value.isEmpty()) {
+            const auto it = values().constFind(r.value);
+            if (it == values().constEnd()) continue;
+            const QString v = (*it)(c);
+            if (!v.isEmpty() && (v == QLatin1String("?") || n.choice(v))) return v;
+        }
+    }
+    return QString();
+}
+
+QStringList validateDetectors(const Tree& t)
+{
+    QStringList out;
+    for (const QString& nid : t.nodeIds()) {
+        const Node* n = t.node(nid);
+        for (const Rule& r : n->rules) {
+            const QString where = QStringLiteral("nœud « %1 », détecteur « %2 »").arg(nid, r.predicate.isEmpty() ? r.value : r.predicate);
+            if (r.predicate.isEmpty() == r.value.isEmpty()) { out << where + QStringLiteral(" : il faut « si » ou « valeur » (un seul)"); continue; }
+            if (!r.predicate.isEmpty() && !predicates().contains(r.predicate)) out << where + QStringLiteral(" : prédicat inconnu");
+            if (!r.value.isEmpty() && !values().contains(r.value)) out << where + QStringLiteral(" : détecteur de valeur inconnu");
+            if (!r.predicate.isEmpty() && r.choice != QLatin1String("?") && !n->choice(r.choice))
+                out << where + QStringLiteral(" : choix « %1 » inexistant").arg(r.choice);
+        }
+    }
+    return out;
+}
+
+QJsonObject Walk::toJson() const
+{
+    QJsonArray p;
+    for (const auto& x : path) p.append(QStringLiteral("%1=%2").arg(x.first, x.second));
+    QJsonObject o{ { QStringLiteral("chemin"), p } };
+    if (!stoppedAt.isEmpty()) o.insert(askUser ? QStringLiteral("demande_utilisateur") : QStringLiteral("arret"), stoppedAt);
+    if (!leaf.skills.isEmpty()) o.insert(QStringLiteral("fiches"), QJsonArray::fromStringList(leaf.skills));
+    if (!leaf.tools.isEmpty()) o.insert(QStringLiteral("outils"), QJsonArray::fromStringList(leaf.tools));
+    if (!leaf.action.isEmpty()) o.insert(QStringLiteral("action"), leaf.action);
+    for (auto it = leaf.params.begin(); it != leaf.params.end(); ++it) o.insert(it.key(), it.value());
+    return o;
+}
+
+Walk walk(const Tree& t, const Context& c, const QString& start)
+{
+    Walk w;
+    Context ctx = c;
+    QString nid = start.isEmpty() ? t.root() : start;
+    for (int guard = 0; guard < 32 && !nid.isEmpty(); ++guard) {
+        const Node* n = t.node(nid);
+        if (!n) break;
+        const QString d = detect(*n, ctx);
+        if (d == QLatin1String("?")) { w.stoppedAt = nid; w.askUser = true; break; }
+        const Choice* ch = d.isEmpty() ? nullptr : n->choice(d);
+        if (!ch) { w.stoppedAt = nid; break; }
+        w.path.append({ nid, ch->id });
+        ctx.path.append({ nid, ch->id });
+        nid = ch->next;
+    }
+    QVector<QPair<QString, QString>> full = c.path;
+    full += w.path;
+    w.leaf = accumulate(t, full);
+    return w;
 }
 
 } // namespace decision

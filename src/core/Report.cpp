@@ -35,6 +35,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 #include <QTextDocumentFragment>
 
 #include "ChrBuilder.h"
+#include "MathText.h"
 
 namespace seldon {
 namespace report {
@@ -61,28 +62,46 @@ QString stripActionLinks(QString html)
     return html;
 }
 
-QString markdownText(const QString& md)
-{
-    QTextDocument d;
-    d.setMarkdown(md);
-    return tidy(d.toPlainText());
-}
-
+// Markdown -> HTML (corps seulement), formules LaTeX ($…$, \(…\)) rendues comme dans le dialogue (MathText) : sans cela,
+// le rapport montrait « $57,81^\circ$ » ou « $\mu\text{T}$ » tels quels (02/12/2026).
 QString markdownHtml(const QString& md)
 {
+    // « ^\circ » est un symbole de degré, pas un exposant (« 57,81° » plutôt que « 57,81∘ » surélevé).
+    static const QRegularExpression degree(QStringLiteral(R"(\^\s*\{?\s*\\circ\s*\}?)"));
+    QString src = md;
+    src.replace(degree, QStringLiteral("°"));
+    QStringList formulas;
+    const QString protectedMd = math::protect(src, formulas);
     QTextDocument d;
-    d.setMarkdown(md);
+    d.setMarkdown(protectedMd);
     const QString h = d.toHtml();
     const qsizetype b = h.indexOf(QLatin1String("<body"));
     const qsizetype b1 = b < 0 ? -1 : h.indexOf(QLatin1Char('>'), b);
     const qsizetype e = h.lastIndexOf(QLatin1String("</body>"));
-    return (b1 < 0 || e < b1) ? md.toHtmlEscaped() : h.mid(b1 + 1, e - b1 - 1);
+    const QString body = (b1 < 0 || e < b1) ? md.toHtmlEscaped() : h.mid(b1 + 1, e - b1 - 1);
+    return formulas.isEmpty() ? body : math::restore(body, formulas);
+}
+
+// Markdown -> texte brut, formules comprises (« 57,81° », « µT »).
+QString markdownText(const QString& md)
+{
+    return tidy(QTextDocumentFragment::fromHtml(markdownHtml(md)).toPlainText());
 }
 
 QString clip(const QString& s, int max)
 {
     if (max <= 0 || s.size() <= max) return s;
     return s.left(std::max(0, max - 2)).trimmed() + QStringLiteral(" …");
+}
+
+// Raccourci par le MILIEU : le début (consignes) et la fin (dernières questions) sont gardés.
+QString clipMiddle(const QString& s, int max)
+{
+    if (max <= 0 || s.size() <= max) return s;
+    static const QString mark = QStringLiteral("\n[…]\n");
+    const int keep = std::max(0, max - int(mark.size()));
+    const int head = keep / 2;
+    return s.left(head) + mark + s.right(keep - head);
 }
 
 QString plotTitle(const QJsonObject& p)
@@ -161,34 +180,55 @@ QString promptFor(const Report& r, int budget)
     const QString head = QStringLiteral(
         "Rédige la SYNTHÈSE de la discussion ci-dessous entre un utilisateur (archéologue ou géologue) et SeldonH, pour un "
         "rapport. Consignes :\n"
-        "- en français, 150 à 300 mots, quatre rubriques courtes en gras : **Objet**, **Données**, **Résultats**, "
+        "- en français, 200 à 400 mots, quatre rubriques courtes en gras : **Objet**, **Données**, **Résultats**, "
         "**Points de vigilance et suites** ;\n"
+        "- couvre TOUTE la discussion, jusqu'à la dernière question (les dernières questions sont souvent les conclusions) ;\n"
         "- reprends les nombres EXACTEMENT comme ils sont écrits ci-dessous (valeurs, intervalles, unités, format de date) ; "
         "n'en calcule, n'en convertis et n'en arrondis aucun ; n'invente aucune mesure, référence ou résultat ;\n"
         "- un résultat absent du déroulé n'existe pas : dis ce qui reste à faire plutôt que de le deviner ;\n"
-        "- n'écris ni bloc de code, ni demande de calcul, ni modèle ChronoModel ;\n"
+        "- texte simple : ni LaTeX (pas de $…$, \\circ, \\mu), ni bloc de code, ni demande de calcul, ni modèle ChronoModel ; "
+        "écris « 57,81° », « 95 ± 2 µT », « -826 → -564 » ;\n"
+        "- termine par une phrase complète ;\n"
         "- ce qui vient des fiches de SeldonH est un calcul exact ; ce que l'assistant a écrit est un commentaire.\n\n"
         "=== Déroulé de la discussion ===\n");
 
-    // Contenu par étape ; les éléments longs sont raccourcis pour tenir dans le budget, les questions sont gardées.
-    int pieces = 0;
-    for (const Step& s : r.steps) pieces += int(s.notices.size() + s.models.size() + s.answers.size());
-    int fixed = int(head.size());
-    for (const Step& s : r.steps) fixed += int(s.question.size()) + 40;
-    const int per = pieces > 0 ? std::max(300, (budget - fixed) / pieces) : budget;
-
-    QString out = head;
-    int n = 0;
-    for (const Step& s : r.steps) {
-        out += s.question.isEmpty() ? QStringLiteral("\n--- Avant la première question ---\n")
-                                    : QStringLiteral("\n--- Question %1 de l'utilisateur ---\n%2\n").arg(++n).arg(s.question);
-        for (const QString& h : s.notices) out += QStringLiteral("[Fiche de SeldonH]\n%1\n").arg(clip(noticeText(h), per));
-        for (const QString& m : s.models) out += QStringLiteral("[Modèle ChronoModel préparé]\n%1\n").arg(clip(m, per));
-        for (const QString& a : s.answers) out += QStringLiteral("[Réponse de l'assistant]\n%1\n").arg(clip(markdownText(a), per));
+    // Rendu d'une étape : `per` = longueur max. d'un élément (fiche, modèle, réponse) ; `brief` : question seule, raccourcie.
+    auto stepText = [&](const Step& s, int n, int per, bool brief) {
+        QString t = s.question.isEmpty() ? QStringLiteral("\n--- Avant la première question ---\n")
+                                         : QStringLiteral("\n--- Question %1 de l'utilisateur ---\n%2\n")
+                                               .arg(n).arg(clip(s.question, brief ? 160 : std::max(240, per)));
+        if (brief) return t + QStringLiteral("(détail omis : voir le déroulé du rapport)\n");
+        for (const QString& h : s.notices) t += QStringLiteral("[Fiche de SeldonH]\n%1\n").arg(clip(noticeText(h), per));
+        for (const QString& m : s.models) t += QStringLiteral("[Modèle ChronoModel préparé]\n%1\n").arg(clip(m, per));
+        for (const QString& a : s.answers) t += QStringLiteral("[Réponse de l'assistant]\n%1\n").arg(clip(markdownText(a), per));
+        return t;
+    };
+    QVector<int> numbers;                          // numéro de question de chaque étape (0 : avant la première)
+    int nq = 0;
+    for (const Step& s : r.steps) numbers << (s.question.isEmpty() ? 0 : ++nq);
+    const QString tail = (r.warnings.isEmpty() ? QString()
+                              : QStringLiteral("\n--- Avertissements affichés ---\n%1\n").arg(clip(r.warnings.join(QLatin1Char('\n')), 1500)))
+                         + (nq > 0 ? QStringLiteral("\n=== Fin du déroulé : %1 question(s) ; la dernière est la question %1. ===\n").arg(nq)
+                                   : QString());
+    // `firstFull` : les étapes avant elle sont résumées à leur question ; les plus récentes gardent leur détail.
+    auto assemble = [&](int per, int firstFull) {
+        QString out = head;
+        for (int i = 0; i < r.steps.size(); ++i) out += stepText(r.steps[i], numbers[i], per, i < firstFull);
+        return out + tail;
+    };
+    // 1) Tout le détail, éléments de plus en plus courts. Avant (13/11/2026), le texte trop long était coupé à la FIN :
+    //    les dernières questions (souvent les conclusions) disparaissaient du prompt, et donc de la synthèse.
+    for (const int per : { 6000, 3000, 2000, 1400, 1000, 700, 500, 350, 250 }) {
+        const QString out = assemble(per, 0);
+        if (out.size() <= budget) return out;
     }
-    if (!r.warnings.isEmpty())
-        out += QStringLiteral("\n--- Avertissements affichés ---\n%1\n").arg(clip(r.warnings.join(QLatin1Char('\n')), per));
-    return clip(out, budget);
+    // 2) Les plus anciennes étapes réduites à leur question, les récentes gardées en détail.
+    for (int first = 1; first <= r.steps.size(); ++first) {
+        const QString out = assemble(250, first);
+        if (out.size() <= budget) return out;
+    }
+    // 3) Dernier recours : raccourci au milieu (consignes et fin du déroulé gardées).
+    return clipMiddle(assemble(250, int(r.steps.size())), budget);
 }
 
 QString cleanSummary(const QString& answer)
@@ -197,6 +237,19 @@ QString cleanSummary(const QString& answer)
     QString s = answer;
     s.replace(code, QString());
     return tidy(s);
+}
+
+QString trimToLastSentence(const QString& text)
+{
+    const QString t = text.trimmed();
+    // Fin de phrase : . ! ? … suivi d'un espace, d'une fin de ligne ou de la fin du texte (pas « 2.8 » ni « -826 → »).
+    static const QRegularExpression end(QStringLiteral("[.!?…»)](?=\\s|$)"));
+    qsizetype cut = -1;
+    for (auto it = end.globalMatch(t); it.hasNext();) cut = it.next().capturedEnd();
+    const qsizetype para = t.lastIndexOf(QStringLiteral("\n\n"));
+    if (para > cut) cut = para;                    // fin de paragraphe plus récente (liste, rubrique)
+    if (cut <= t.size() / 3) return t;             // rien de propre à garder : texte tel quel
+    return t.left(cut).trimmed();
 }
 
 QString toPlainText(const Report& r)
@@ -229,7 +282,13 @@ QString toPlainText(const Report& r)
         }
         for (const QString& m : s.models) t += QStringLiteral("\nModèle ChronoModel préparé :\n%1\n").arg(m);
         for (const QJsonObject& p : s.plots) t += QStringLiteral("[Figure : %1]\n").arg(plotTitle(p));
-        if (s.notices.isEmpty() && s.models.isEmpty()) t += QStringLiteral("(réponse de l'assistant seulement, voir l'export de la conversation)\n");
+        if (s.notices.isEmpty() && s.models.isEmpty()) {
+            // Question sans calcul de SeldonH (interprétation, contexte historique…) : la réponse est la seule trace de
+            // l'échange ; elle est reprise, étiquetée comme commentaire (02/12/2026).
+            if (s.answers.isEmpty()) t += QStringLiteral("(pas de résultat calculé par SeldonH)\n");
+            for (const QString& a : s.answers)
+                t += QStringLiteral("\nRéponse de l'assistant (commentaire, non calculé par SeldonH) :\n%1\n").arg(markdownText(a));
+        }
     }
 
     if (!r.warnings.isEmpty()) {
@@ -277,8 +336,11 @@ QString toHtml(const Report& r, const std::function<QString(int, int)>& figureUr
             if (!url.isEmpty()) h += QStringLiteral("<p><img src=\"%1\" width=\"560\"><br><i>%2</i></p>").arg(url, plotTitle(s.plots[k]).toHtmlEscaped());
             else h += QStringLiteral("<p><i>Figure : %1</i></p>").arg(plotTitle(s.plots[k]).toHtmlEscaped());
         }
-        if (s.notices.isEmpty() && s.models.isEmpty())
-            h += QStringLiteral("<p><i>Réponse de l'assistant seulement (voir l'export de la conversation).</i></p>");
+        if (s.notices.isEmpty() && s.models.isEmpty()) {
+            if (s.answers.isEmpty()) h += QStringLiteral("<p><i>Pas de résultat calculé par SeldonH.</i></p>");
+            for (const QString& a : s.answers)
+                h += QStringLiteral("<p><i>Réponse de l'assistant (commentaire, non calculé par SeldonH) :</i></p>") + markdownHtml(a);
+        }
     }
 
     if (!r.warnings.isEmpty()) {

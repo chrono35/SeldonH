@@ -130,6 +130,9 @@ private:
     QComboBox*      calcComment_;
     QCheckBox*      keepHistory_;
     QSpinBox*       skillChars_;
+    QSpinBox*       treeDoubt_;         // aiguillage : seuil de doute (%)
+    QCheckBox*      geoEnabled_;        // coordonnées des lieux par OpenStreetMap
+    QLineEdit*      geoContact_;        // adresse de contact envoyée à OpenStreetMap
     QLineEdit*      skillsDir_;
     QPlainTextEdit* userPrompt_;
     QComboBox*      dateFormat_;

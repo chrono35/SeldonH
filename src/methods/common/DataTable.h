@@ -60,6 +60,11 @@ struct Table {
     QStringList        problems;     // raison pour une ligne non datable (vide sinon)
     QStringList        notes;        // remarques de lecture (méthode déduite, dates Excel, lignes ignorées…)
     int  headerLine = 0;             // ligne de l'en-tête dans la source
+    // Fichier au format d'import de ChronoModel (« Event;méthode;nom;… », lu par parseChronoModelCsv) : colonnes
+    // « Event », « Méthode », « Nom », puis les valeurs telles qu'écrites ; séparateurs du fichier, repris à l'export.
+    bool chronoModelCsv = false;
+    QChar csvSeparator;
+    QChar csvDecimal;
     bool isValid() const { return !headers.isEmpty() && !cells.isEmpty(); }
     int  datable() const;            // nombre de lignes datables
     int  column(const QString& header) const;      // colonne d'après son en-tête (sans casse ni accents), -1 sinon
@@ -78,8 +83,41 @@ Table parseText(const QString& text, const QString& source, QString* error = nul
 // passage du tableau dans le texte (le reste est la consigne de l'utilisateur).
 bool looksLikeTable(const QString& text, int* start = nullptr, int* length = nullptr);
 
-// Ressemble au format d'import de ChronoModel (« method;dating name;… ») ou aux traces MCMC : pas un tableau à lire ici.
+// Ressemble à l'ancien tableau CSV de ChronoModel à en-tête « method;dating name;… » (courbe âge-profondeur, lu par
+// le modèle de langage avec la fiche 13) : pas un tableau à lire ici.
 bool isChronoModelImport(const QString& text);
+
+// Format d'import CSV de ChronoModel (ImportDataView, Date::fromCSV de ChronoModel 3.x) : une datation par ligne,
+//   Event ; méthode ; nom ; valeurs du plugin ; [décalage : fixed|range|gaussian ; valeur 1 ; valeur 2]
+// méthode : Gauss, 14C (ou C14), F14C, TL/OSL, Unif, AM, Density, ou « Bound » (borne). Lignes « Title… », « Structure… »
+// et commentaires (« # », « // ») ignorés. Les lignes de même Event forment un seul Event dans ChronoModel.
+// Gauss : moyenne ; erreur ; mode = « none » (ou vide : gaussienne directe), « equation » ; a ; b ; c (g(t) = a·t² + b·t + c,
+// a = b = 0 refusé), ou le nom d'une courbe de Calib/Gauss. 14C : âge ; erreur ; courbe ; ΔR ; erreur ΔR. F14C : valeur ;
+// erreur ; courbe. TL/OSL : âge ; erreur ; année de mesure. Unif : min ; max.
+// Lit aussi les lignes sans colonne Event (méthode en première colonne, comme l'ancien format) : Event vide.
+// Tableau invalide (et `error`) si le texte n'est pas à ce format, ou s'il commence par un en-tête de tableau ordinaire
+// (« Nom;Méthode;Âge… » : lu par parseText) ou par l'ancien en-tête « method;dating name ».
+Table parseChronoModelCsv(const QString& text, const QString& source, QString* error = nullptr);
+Table chronoModelCsvFromGrid(const QVector<QStringList>& grid, const QString& source, QString* error = nullptr,
+                             const QVector<int>& lineNumbers = {});
+
+// Export au format d'import de ChronoModel des lignes choisies (datations lues par SeldonH, pas les cellules).
+//   event   : nom d'Event unique pour toutes les lignes (« toutes dans un Event ») ;
+//   groupBy : sinon, colonne qui nomme l'Event (« US » → « US 12 ») ;
+//   sinon   : colonne Event d'un fichier de ChronoModel, ou un Event par ligne, nommé d'après la date (rendu unique).
+// Séparateurs : ceux du fichier de ChronoModel lu, sinon `separator` (« ; » par défaut, décimale « , » ; « , » → décimale
+// « . ») ; ils doivent être ceux des préférences de ChronoModel. Les datations que ChronoModel ne peut pas importer par
+// CSV (archéomagnétisme, densité) sont écartées et listées dans `skipped`.
+struct ChronoCsv {
+    QString     text;
+    int         lines = 0;       // lignes de datations écrites
+    int         events = 0;      // Events distincts
+    QChar       separator, decimal;
+    QStringList skipped;         // « ligne 4 (Ly-12) : … »
+    QStringList notes;           // remarques (noms d'Events rendus uniques, décalage d'une gaussienne par équation…)
+};
+ChronoCsv toChronoModelCsv(const Table& t, const QVector<int>& rows, const QString& event = QString(),
+                           const QString& groupBy = QString(), const QString& separator = QString());
 
 // Tableau courant de la conversation (comme les traces MCMC).
 void setCurrent(const Table& t);

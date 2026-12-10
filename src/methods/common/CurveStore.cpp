@@ -136,6 +136,21 @@ QStringList CurveStore::extraRoots()
     return gRoots;
 }
 
+QString CurveStore::canonical(const QString& methodId, const QString& name, QChar component)
+{
+    QString n = name.trimmed().toLower();
+    for (const char* ext : { ".ref", ".14c", ".csv" })
+        if (n.endsWith(QLatin1String(ext))) { n.chop(4); break; }
+    if (n.isEmpty()) return n;
+    const QStringList known = names(methodId);
+    if (known.contains(n)) return n;
+    if (!component.isNull()) {
+        const QString withComp = n + QLatin1Char('_') + component.toLower();
+        if (known.contains(withComp)) return withComp;
+    }
+    return n;
+}
+
 QString CurveStore::findNamed(const QString& methodId, const QString& text, int* pos)
 {
     auto isWordChar = [](QChar c) { return c.isLetterOrNumber() || c == QLatin1Char('_'); };
@@ -158,8 +173,9 @@ QString CurveStore::findNamed(const QString& methodId, const QString& text, int*
 QString CurveStore::sourceOf(const QString& methodId, const QString& name)
 {
     {
-        QString n = name.toLower();
-        if (n.endsWith(QLatin1String(".csv"))) n.chop(4);
+        QString n = name.trimmed().toLower();
+        for (const char* ext : { ".ref", ".14c", ".csv" })
+            if (n.endsWith(QLatin1String(ext))) { n.chop(4); break; }
         QMutexLocker lock(&gMutex);
         if (gSessionPaths.contains(methodId + '/' + n)) return QStringLiteral("📎 ") + gSessionPaths.value(methodId + '/' + n);
     }
@@ -205,8 +221,10 @@ bool CurveStore::looksLikeGaussRef(const QString& fileName, const QString& text)
 
 const RefCurve* CurveStore::get(const QString& methodId, const QString& name0, CurveFormat fmt, bool asF14C)
 {
-    QString name = name0.toLower();
-    if (name.endsWith(QLatin1String(".csv"))) name.chop(4);     // plugin Gauss du .chr : « courbe.csv »
+    // Casse et extension indifférentes (« EurW_2017_F.ref », « IntCal20.14C », plugin Gauss du .chr : « courbe.csv »).
+    QString name = name0.trimmed().toLower();
+    for (const char* ext : { ".ref", ".14c", ".csv" })
+        if (name.endsWith(QLatin1String(ext))) { name.chop(4); break; }
     const QString key = methodId + '/' + name + (asF14C ? "#f" : "#a");
     {
         QMutexLocker lock(&gMutex);

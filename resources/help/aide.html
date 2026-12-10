@@ -56,6 +56,7 @@
   <li><a href="#interface">2. L'interface</a></li>
   <li><a href="#dater">3. Faire une datation</a></li>
   <li><a href="#calculatrice">3 bis. Calculatrice</a></li>
+  <li><a href="#lieux">3 ter. Coordonnées d'un lieu (OpenStreetMap)</a></li>
   <li><a href="#resultats">4. Lire un résultat (HPD)</a></li>
   <li><a href="#evenement">4 bis. Combiner des datations en un événement</a></li>
   <li><a href="#combinaison">4 ter. Combinaison de datations (« Combine »)</a></li>
@@ -102,6 +103,7 @@
 <ul>
   <li><b>Revenir à une conversation</b> : double-clic (ou sélection puis <i>Ouvrir</i>). La conversation est réaffichée telle qu'elle était, avec ses courbes, et vous pouvez la <b>poursuivre</b> : l'assistant retrouve tout le contexte, même si vous changez de modèle entre-temps. La conversation que vous quittez reste dans l'historique.</li>
   <li><b>Nouvelle conversation</b> : le bouton en haut du volet (ou <i>Fichier &gt; Nouvelle conversation</i>).</li>
+  <li><b>Renommer</b> : bouton ✎ à droite du titre, ou double-clic sur le titre, pour la conversation affichée ; clic droit <i>Renommer…</i> (ou <code>F2</code>) dans l'historique pour une autre. Le titre est repris dans l'historique et dans le rapport de synthèse ; un titre vide revient au titre automatique (la première question).</li>
   <li><b>Supprimer</b> : sélection puis <i>Supprimer</i> (ou touche <code>Suppr</code>, ou clic droit). <i>Tout effacer…</i> vide l'historique. Une suppression est définitive, après confirmation ; si la conversation supprimée est celle qui est affichée, l'écran est vidé.</li>
   <li><b>Rechercher</b> : la zone en haut du volet filtre les conversations par leur titre (la première question).</li>
   <li>Pendant qu'une réponse est en cours, on ne peut pas ouvrir une autre conversation.</li>
@@ -146,7 +148,7 @@
     <td><a class="ex" data-method="am">archéomagnétisme : inclinaison 65°, alpha95 = 1</a><br>
         <a class="ex" data-method="am">archéomagnétisme : inclinaison 62, déclinaison -3, α95 = 2</a><br>
         <a class="ex" data-method="am">archéomagnétisme : intensité 52 +- 3 µT</a></td>
-    <td>Inclinaison (I), déclinaison (D) et/ou intensité (F), avec α95 pour les directions. Courbes intégrées : Paris (Gallet 2002) pour I et D, GwH2013 pour F, Bulgarie. La déclinaison seule demande aussi l'inclinaison : son erreur vaut α95 / (2,448 · cos I).</td>
+    <td>Inclinaison (I), déclinaison (D) et/ou intensité (F), avec α95 pour les directions. Courbes intégrées : Paris — <code>gal2002sph2014_i</code>, <code>gal2002sph2014_d</code> et <code>eurw_2017_f</code> (courbes par défaut) — ; <code>gwh2013uni_f</code> ; Bulgarie (<code>bulgaria_i</code>, <code>_d</code>, <code>_f</code>). Un nom de courbe se donne sans tenir compte des majuscules ni de l'extension <code>.ref</code> ; sans composante (« gal2002sph2014 »), SeldonH ajoute celle de la mesure. La déclinaison seule demande aussi l'inclinaison : son erreur vaut α95 / (2,448 · cos I).</td>
   </tr>
   <tr>
     <td><b>Gaussienne</b></td>
@@ -273,18 +275,18 @@
 <p>8033 ans est la vie moyenne de Libby (5568 / ln 2). L'erreur est prise du côté ancien, comme dans ChronoModel ; sans erreur (<code>C14toF14C(2500)</code>), seule la valeur est convertie.</p>
 
 <h3 id="calc-am">Archéomagnétisme : VGP, GAD, VADM</h3>
-<p>Angles en degrés ; <b>latitude nord et longitude est positives</b> ; intensité F en µT ; moments dipolaires en 10²² A·m². Pour une courbe de Paris, site de référence 48,85° N ; 2,35° E (vérifiez les coordonnées de référence de la courbe utilisée).</p>
+<p>Angles en degrés ; <b>latitude nord et longitude est positives</b> ; intensité F en µT ; moments dipolaires en 10²² A·m². Site de référence <b>omis</b> (<code>ReducGAD(I; lat)</code>, <code>ReducVGP(lat; lon; D; I)</code>, <code>ReducVADM(F; lat)</code>) : <b>Paris</b>, 48,856614° N ; 2,3522219° E, celui des courbes par défaut (<code>gal2002sph2014_i</code>, <code>_d</code>, <code>eurw_2017_f</code>) ; le détail du calcul le rappelle. Pour une autre courbe, donnez ses coordonnées de référence.</p>
 <table>
   <tr><th>Fonction</th><th>Résultat</th></tr>
   <tr><td><code>VGP(lat; lon; D; I)</code> ou <code>VGP(lat; lon; D; I; α95)</code></td><td>Pôle géomagnétique virtuel : latitude (valeur principale), longitude ; avec α95, les demi-axes dp et dm du cône de confiance.</td></tr>
   <tr><td><code>VGPtoDI(latP; lonP; lat; lon)</code></td><td>Direction D, I que produit ce pôle au site (lat, lon) ; valeur principale I.</td></tr>
-  <tr><td><code>ReducVGP(lat; lon; D; I; latRef; lonRef)</code></td><td><b>Réduction par le VGP</b> d'une direction mesurée au site vers le site de référence : D et I réduites (valeur principale I).</td></tr>
+  <tr><td><code>ReducVGP(lat; lon; D; I; latRef; lonRef)</code> ou <code>ReducVGP(lat; lon; D; I)</code></td><td><b>Réduction par le VGP</b> d'une direction mesurée au site vers le site de référence : D et I réduites (valeur principale I).</td></tr>
   <tr><td><code>IGAD(lat)</code></td><td>Inclinaison du dipôle axial centré (GAD) : atan(2 tan lat).</td></tr>
-  <tr><td><code>ReducGAD(I; lat; latRef)</code></td><td><b>Réduction par le GAD</b> de l'inclinaison seule : I + I<sub>GAD</sub>(latRef) − I<sub>GAD</sub>(lat). D inchangée.</td></tr>
+  <tr><td><code>ReducGAD(I; lat; latRef)</code> ou <code>ReducGAD(I; lat)</code></td><td><b>Réduction par le GAD</b> de l'inclinaison seule : I + I<sub>GAD</sub>(latRef) − I<sub>GAD</sub>(lat). D inchangée.</td></tr>
   <tr><td><code>VADM(F; lat)</code> ou <code>VADM(F; σF; lat)</code></td><td>Moment dipolaire axial virtuel : 4π R³ F / (µ0 √(1 + 3 sin² lat)), R = 6 371,2 km ; avec σF, son erreur.</td></tr>
   <tr><td><code>VDM(F; I)</code> ou <code>VDM(F; σF; I)</code></td><td>Moment dipolaire virtuel : même formule avec la latitude magnétique, tan λ<sub>m</sub> = tan I / 2.</td></tr>
   <tr><td><code>VADMtoF(m; lat)</code></td><td>Intensité (µT) produite à la latitude lat par le moment m.</td></tr>
-  <tr><td><code>ReducVADM(F; lat; latRef)</code></td><td><b>Réduction par le VADM</b> de l'intensité vers le site de référence : F √(1 + 3 sin² latRef) / √(1 + 3 sin² lat). L'erreur se réduit dans le même rapport.</td></tr>
+  <tr><td><code>ReducVADM(F; lat; latRef)</code> ou <code>ReducVADM(F; lat)</code></td><td><b>Réduction par le VADM</b> de l'intensité vers le site de référence : F √(1 + 3 sin² latRef) / √(1 + 3 sin² lat). L'erreur se réduit dans le même rapport.</td></tr>
 </table>
 <p>Une fonction à plusieurs résultats affiche tout ; sa valeur principale sert dans un calcul. Affectée à une variable (<code>p = VGP(…)</code>), elle crée aussi <code>p_lon</code>, <code>p_dp</code>, <code>p_dm</code> (ou <code>_err</code>, <code>_d</code>…, indiqués sous le résultat).</p>
 
@@ -312,16 +314,29 @@
 <p>Ces fonctions ouvrent le graphique dans le panneau de droite (vignette dans la conversation, export PNG ou SVG). Le nom des variables sert de titre aux axes.</p>
 <table>
   <tr><th>Écriture</th><th>Graphique</th></tr>
-  <tr><td><code>hist(x)</code>, <code>hist(x; classes)</code>, <code>hist(x; classes; min; max)</code></td><td><b>Histogramme</b>. Sans nombre de classes (ou 0) : règle de Freedman–Diaconis (largeur 2 × écart interquartile / n<sup>1/3</sup>), ou de Sturges si l'écart interquartile est nul. Résultat : les effectifs par classe.</td></tr>
+  <tr><td><code>hist(x)</code>, <code>hist(x; classes)</code>, <code>hist(x; classes; min; max)</code>, <code>hist(x; h = 2)</code>, <code>hist(x; n = 8)</code>, <code>hist(x; h = 5; min = 0; max = 100)</code></td><td><b>Histogramme</b>. Sans nombre de classes (ou 0) : règle de Freedman–Diaconis (largeur 2 × écart interquartile / n<sup>1/3</sup>), ou de Sturges si l'écart interquartile est nul. <code>h =</code> (ou <code>largeur =</code>) impose la largeur des classes, qui partent de <code>min</code> (ou de la plus petite valeur) ; <code>n =</code> (ou <code>classes =</code>) impose leur nombre ; <code>min =</code> et <code>max =</code> bornent la fenêtre (les valeurs hors de la fenêtre sont comptées à part). Ne donne pas h et n ensemble. Résultat : les effectifs par classe.</td></tr>
   <tr><td><code>courbe(x; y)</code>, <code>courbe(x; y; ey)</code>, <code>courbe(x; y; ex; ey)</code></td><td><b>Courbe X/Y</b> (trait et points), avec ou sans barres d'erreur sur Y, sur X et Y. Une erreur est un nombre (la même pour tous) ou une liste ; 0 pour aucune (<code>courbe(x; y; ex; 0)</code> : erreur sur X seulement).</td></tr>
   <tr><td><code>nuage(…)</code></td><td>Mêmes arguments, <b>points seuls</b> sans trait.</td></tr>
   <tr><td><code>boxplot(a)</code>, <code>boxplot(a; b; …)</code></td><td><b>Boîte à moustaches</b> par liste : quartiles (de type 7, comme R et numpy), médiane, moustaches jusqu'aux valeurs à moins de 1,5 × l'écart interquartile, valeurs isolées au-delà. Résultat : les médianes.</td></tr>
 </table>
 <ul>
   <li><a class="ex">x = [52,1; 55,3; 54,8; 57,2; 53,9; 56,1; 58,4; 54,2; 55,7; 49,5]; hist(x)</a></li>
+  <li><a class="ex">x = [52,1; 55,3; 54,8; 57,2; 53,9; 56,1; 58,4; 54,2; 55,7; 49,5]; hist(x; h = 2; min = 48)</a></li>
   <li><a class="ex">age = [100; 200; 300; 400]; prof = [1,5; 2; 3,2; 3,6]; courbe(age; prof; [10; 20; 15; 30]; 0,2)</a></li>
   <li><a class="ex">a = [2; 4; 4; 5; 6; 7; 15]; b = [3; 3; 4; 6; 8; 9; 9]; boxplot(a; b)</a></li>
 </ul>
+
+<h2 id="lieux">3 ter. Coordonnées d'un lieu (OpenStreetMap)</h2>
+<p>SeldonH cherche la latitude et la longitude d'un lieu avec le service Nominatim d'<b>OpenStreetMap</b> (Internet). Les coordonnées viennent de ce service, jamais de l'assistant : il ne les devine pas.</p>
+<ul>
+  <li><b>Demande directe</b>, par exemple pour un autre logiciel (SIG…) : la fiche donne chaque lieu trouvé en degrés décimaux et en degrés, minutes, secondes, avec un lien vers la carte pour le vérifier. Le plus probable est en premier ; plusieurs lieux peuvent porter le même nom : précisez la commune ou le département.</li>
+  <li><b>Archéomagnétisme</b> : « réduis au site de Saint-Aubin d'Angers » sans coordonnées écrites. SeldonH cherche le lieu, montre ce qu'il a trouvé et donne ces coordonnées à l'assistant pour la réduction. Coordonnées écrites dans la question : elles sont utilisées telles quelles, sans recherche.</li>
+</ul>
+<ul>
+  <li><a class="ex">Coordonnées de Bibracte</a></li>
+  <li><a class="ex">Latitude et longitude du Mont Beuvray pour QGIS</a></li>
+</ul>
+<table><tr><td class="note">Système WGS 84 (EPSG:4326) : latitude positive au nord, longitude positive à l'est, négative à l'ouest. SeldonH s'identifie auprès d'OpenStreetMap par l'adresse de son projet : vous n'avez rien à saisir. Quand plus de 50 lieux sont cherchés d'un coup (pour remplir un tableau, par exemple), SeldonH propose d'indiquer votre courriel ; c'est facultatif, et il n'est envoyé qu'avec les recherches de lieux. Une recherche par seconde au plus ; les résultats sont gardés sur cet ordinateur (ils restent disponibles sans Internet). Option et adresse : Édition &gt; Préférences. Données © les contributeurs d'OpenStreetMap (ODbL).</td></tr></table>
 
 <h2 id="resultats">4. Lire un résultat (HPD)</h2>
 <p>Une densité calibrée n'est <b>pas gaussienne</b> : elle est souvent multimodale (plateaux de la courbe). On ne la résume donc <b>jamais</b> par « ± 1σ » ou « ± 2σ ». SeldonH donne :</p>
@@ -419,6 +434,7 @@
   <li><b>En-têtes reconnus</b> (français ou anglais) : nom / code labo / échantillon, méthode, âge / valeur, erreur (±, σ), année de mesure (TL/OSL), courbe, ΔR et son erreur, F14C, inclinaison, déclinaison, α95, intensité et son erreur, min et max (date uniforme), décalage (« fixe 15 », « entre 10 et 40 », « gaussien 30 ± 10 »), couleur. Les autres colonnes (US, site, matériau, phase…) sont gardées pour les sélections. Une ligne de titre au-dessus de l'en-tête est ignorée.</li>
   <li><b>Méthode</b> : une colonne « Méthode » (14C, TL, OSL, archéomagnétisme, gaussienne, uniforme…) ; sans elle, SeldonH la déduit des colonnes remplies (inclinaison → archéomagnétisme, année de mesure → TL), de l'unité « BP » ou du code de laboratoire (Ly-, GrA-, Beta-, Poz-…), et le signale.</li>
   <li><b>Une valeur « 2500 ± 30 »</b> dans une seule cellule est comprise.</li>
+  <li><b>Fichier d'import CSV de ChronoModel</b> (une datation par ligne : <code>Event;méthode;nom;valeurs…</code>, méthode Gauss, 14C, TL/OSL, Unif ; lignes <code>Title</code>, <code>Structure</code> et commentaires <code>#</code>, <code>//</code> ignorés) : lu comme tableau, toutes les lignes. Un fichier sans colonne Event (méthode en première colonne) ou des gaussiennes sans colonne « mode » (<code>GAUSS,nom,âge,erreur,0,1,0</code>) sont lus quand même et signalés : ChronoModel ne les importerait pas tels quels.</li>
 </ul>
 <p>Demandez ensuite ce que vous voulez faire de ces lignes. Les demandes simples sont faites par SeldonH sans le modèle de langage :</p>
 <ul>
@@ -426,6 +442,7 @@
   <li><a class="ex">Date les TL du tableau</a> — une calibration par ligne : récapitulatif (HPD, médiane) et graphique</li>
   <li><a class="ex">Fais un événement « Four » avec les 14C du tableau</a></li>
   <li><a class="ex">Fais un modèle ChronoModel avec le tableau</a> — un événement par ligne, modèle dessiné et proposé à l'enregistrement (.chr)</li>
+  <li><a class="ex">Transforme le tableau en CSV pour ChronoModel</a> — fichier d'import de ChronoModel écrit par SeldonH (<code>Event;méthode;nom;valeurs</code> ; gaussienne : <code>moyenne;erreur;none</code>, <code>equation;a;b;c</code> ou nom de courbe), aperçu et lien <i>Enregistrer le fichier CSV pour ChronoModel…</i>. « … dans un seul Event » met toutes les lignes dans le même Event (ChronoModel réunit les lignes de même nom d'Event). Séparateur : celui du fichier lu, sinon « ; » avec la décimale « , » (« séparateur virgule » : « , » et « . ») ; il doit être le même dans les préférences de ChronoModel. Dans ChronoModel : Import CSV, puis glisser les lignes sur la scène des Events.</li>
 </ul>
 <p>Les demandes avec d'autres critères passent par l'assistant, qui les traduit en sélection ; SeldonH prend toujours les valeurs dans le tableau (l'assistant ne les recopie jamais) :</p>
 <ul>

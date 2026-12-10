@@ -32,6 +32,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 //   llm_cli modele.gguf --selftest      vérifications automatiques (gabarit, cache KV, arrêt, troncature)
 //   options : --ctx N  --max N  --think  --cpu  --threads N (0 = automatique)  --cpuinfo
 //             --grammar 'root ::= "oui" | "non"'   réponse forcée par une grammaire GBNF (arbre de décision)
+//             --choices oui,non                    notation des choix : pourcentage de chaque choix (arbre de décision)
 //
 // Compilation (après scripts/build_llama.sh) :
 //   macOS : c++ -std=c++17 -O2 -I third_party/llama-install/include tests/llm_cli.cpp src/llm/LlmCore.cpp src/llm/CpuTopology.cpp
@@ -44,6 +45,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 #include "../src/llm/LlmCore.h"
 #include "../src/llm/CpuTopology.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
@@ -163,6 +165,30 @@ static int selftest(const std::string& model, int ctx)
         std::printf("  réponse contrainte : « %s »\n", out.c_str());
     }
 
+    // 7. Notation des choix (09/12/2026) : pourcentages de somme 1, choix à préfixe commun séparés, cache revenu au prompt
+    {
+        std::vector<ChatMessage> gchat = { { "system", "Assistant." },
+            { "user", "Message : « Courbe avec inclinaison et déclinaison, sans intensité ». Quel type de courbe ? "
+                      "Réponds par un seul identifiant : inclinaison, inc_dec, inc_dec_int." } };
+        SamplingParams gs; gs.temperature = 0.0f; gs.choices = { "inclinaison", "inc_dec", "inc_dec_int" };
+        std::string out; GenStats gst;
+        const bool ok = small.generate(gchat, gs, [&](const std::string& piece) { out += piece; return true; }, err, &gst);
+        double sum = 0; for (double p : gst.choiceProbs) sum += p;
+        CHECK(ok && gst.choiceProbs.size() == 3 && std::fabs(sum - 1.0) < 1e-6, "notation : trois pourcentages de somme 1");
+        CHECK(gst.generated == 0 && (out == "inclinaison" || out == "inc_dec" || out == "inc_dec_int"), "notation : choix le plus probable rendu, rien de généré");
+        std::printf("  inclinaison %.1f %%, inc_dec %.1f %%, inc_dec_int %.1f %% -> « %s » (%.0f ms)\n",
+                    100 * gst.choiceProbs[0], 100 * gst.choiceProbs[1], 100 * gst.choiceProbs[2], out.c_str(), gst.genMs);
+        // Même question, choix dans l'ordre inverse : chaque choix est noté après le retour du cache au prompt, l'ordre ne
+        // change donc rien ; le prompt est retrouvé dans le cache (en entier, ou depuis un point de reprise si hybride).
+        SamplingParams rs = gs; rs.choices = { "inc_dec_int", "inc_dec", "inclinaison" };
+        GenStats g2; std::string out2;
+        small.generate(gchat, rs, [&](const std::string& piece) { out2 += piece; return true; }, err, &g2);
+        CHECK(g2.reusedTokens > 0, "notation : le prompt est réutilisé ensuite");
+        bool same = g2.choiceProbs.size() == 3;
+        for (size_t i = 0; same && i < 3; ++i) same = std::fabs(g2.choiceProbs[2 - i] - gst.choiceProbs[i]) < 2e-3;
+        CHECK(same && out2 == out, "notation : indépendante de l'ordre des choix (retour au prompt après chaque choix)");
+    }
+
     std::printf("== %s ==\n", g_fail ? "ECHEC" : "TOUT EST OK");
     return g_fail ? 1 : 0;
 }
@@ -174,6 +200,7 @@ int main(int argc, char** argv)
     int ctx = 4096, maxTok = 512, threads = 0;
     bool self = false, think = false, cpu = false, cpuinfo = !std::strcmp(argv[1], "--cpuinfo");
     std::string grammar;
+    std::vector<std::string> choices;
     for (int i = 2; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--selftest")) self = true;
         else if (!std::strcmp(argv[i], "--think")) think = true;
@@ -183,6 +210,10 @@ int main(int argc, char** argv)
         else if (!std::strcmp(argv[i], "--threads") && i + 1 < argc) threads = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--cpuinfo")) cpuinfo = true;
         else if (!std::strcmp(argv[i], "--grammar") && i + 1 < argc) grammar = argv[++i];
+        else if (!std::strcmp(argv[i], "--choices") && i + 1 < argc) {
+            std::string l = argv[++i];
+            for (size_t a = 0, b; a <= l.size(); a = b + 1) { b = l.find(',', a); if (b == std::string::npos) b = l.size(); if (b > a) choices.push_back(l.substr(a, b - a)); }
+        }
     }
     {
         const CpuTopology& t = cpuTopology();
@@ -201,7 +232,7 @@ int main(int argc, char** argv)
                 core.description().c_str(), core.contextSize(), core.threads(), core.threadsBatch());
 
     std::vector<ChatMessage> chat = { { "system", "Tu es un assistant d'aide à la datation en archéologie. Réponds en français." } };
-    SamplingParams sp; sp.maxTokens = maxTok; sp.enableThinking = think; sp.grammar = grammar;
+    SamplingParams sp; sp.maxTokens = maxTok; sp.enableThinking = think; sp.grammar = grammar; sp.choices = choices;
     for (std::string line; std::printf("\n> "), std::fflush(stdout), std::getline(std::cin, line);) {
         if (line == "/quit") break;
         if (line == "/reset") { chat.resize(1); core.resetCache(); continue; }
@@ -209,6 +240,7 @@ int main(int argc, char** argv)
         GenStats st;
         runTurn(core, chat, line, sp, st, true);
         const double tps = st.genMs > 0 ? st.generated * 1000.0 / st.genMs : 0;
+        for (size_t k = 0; k < st.choiceProbs.size(); ++k) std::printf("\n  %s : %.1f %%", choices[k].c_str(), 100 * st.choiceProbs[k]);
         std::printf("\n[prompt %d (cache %d), %d tokens, %.1f tok/s]\n", st.promptTokens, st.reusedTokens, st.generated, tps);
     }
     return 0;

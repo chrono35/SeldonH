@@ -174,6 +174,13 @@ QStringList forTable(const datatable::Table& t, int max)
             if (methods.contains(n.first)) { add(out, QStringLiteral("Extrais les dates %1 du tableau").arg(n.second), max); break; }
     if (t.datable() >= 2) add(out, QStringLiteral("Combine les dates du tableau"), max);
     add(out, QStringLiteral("Fais un modèle ChronoModel avec le tableau"), max);
+    // Fichier d'import de ChronoModel mal formé (sans colonne Event, gaussiennes sans mode) : le réécrire.
+    if (t.chronoModelCsv) {
+        bool fix = false;
+        for (const QString& n : t.notes) fix = fix || n.startsWith(QChar(0x26A0));
+        add(out, fix ? QStringLiteral("Corrige le fichier au format d'import CSV de ChronoModel")
+                     : QStringLiteral("Transforme le tableau en CSV pour ChronoModel"), max);
+    }
     // Une colonne de regroupement (US, phase, niveau…) : l'assistant traduit le regroupement.
     for (int c = 0; c < t.headers.size(); ++c) {
         if (c < t.roles.size() && t.roles[c] != datatable::Role::Other) continue;

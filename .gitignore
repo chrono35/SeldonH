@@ -115,3 +115,6 @@ CMakeLists.txt.user*
 /resources/icons/propositions
 /resources/icons/_ancien
 /QtInstaller_SeldonH/installer-config/_ancien
+
+# Sauvegardes avant modification (*.avant_xxx.bak), rangées hors des sources
+_sauvegardes/

@@ -285,9 +285,11 @@ inline DateFormat detect(const QString& question, DateFormat fallback)
     const QString q = text::fold(question);
     auto has = [&](const char* re) { return QRegularExpression(QString::fromLatin1(re)).match(q).hasMatch(); };
 
-    const char* outVerb = "(?:resultats?|donne\\w*|exprim\\w*|affich\\w*|present\\w*|sortie|intervalles?|densites?|dates?|ages?|annees?)";
+    const char* outVerb = "(?:resultats?|donne\\w*|exprim\\w*|affich\\w*|present\\w*|sortie|intervalles?|densites?|dates?|ages?|annees?|"
+                         "graphes?|graphiques?|courbes?|figures?|trac\\w*|axes?|echelles?)";
     // Anglais : « give the results in ka », « express the intervals in BP ».
-    const char* outVerbEn = "(?:results?|give\\w*|express\\w*|display\\w*|show\\w*|output|intervals?|densit\\w*|dates?|ages?|years?)";
+    const char* outVerbEn = "(?:results?|give\\w*|express\\w*|display\\w*|show\\w*|output|intervals?|densit\\w*|dates?|ages?|years?|"
+                           "graphs?|plots?|curves?|figures?|axis|axes|scales?)";
     auto after = [&](const QString& unit) {
         return QRegularExpression(QStringLiteral("\\b%1\\b[^.\\n\\d±]{0,60}\\ben\\s+(?:annees\\s+|age\\s+|date\\s+)?%2\\b")
                                       .arg(QString::fromLatin1(outVerb), unit)).match(q).hasMatch()
@@ -313,6 +315,13 @@ inline DateFormat detect(const QString& question, DateFormat fallback)
     if (after(QStringLiteral("ka")))                     return DateFormat::Ka;
     if (after(QStringLiteral("ma")))                     return DateFormat::Ma;
     return fallback;
+}
+
+// Vrai si la question nomme elle-même un format (« refais les graphes en Age BP ») : detect() ne retombe alors pas
+// sur le format par défaut, quel qu'il soit (03/12/2026).
+inline bool named(const QString& question)
+{
+    return detect(question, DateFormat::BcAd) == detect(question, DateFormat::Numeric);
 }
 
 // Rappel pour le message système : format des dates choisi par l'utilisateur.

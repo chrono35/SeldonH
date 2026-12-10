@@ -63,6 +63,14 @@ struct AppSettings {
     // (PATH et emplacements usuels). Délai maximal d'un programme, en secondes (R démarre lentement : 60 s par défaut).
     QString rscriptPath;
     int     rTimeout    = 60;
+    // Aiguillage (arbre de décision, modèle local) : quand le choix le plus probable du modèle de langage est sous ce
+    // pourcentage, SeldonH pose la question à l'utilisateur (09/12/2026). 0 = jamais.
+    int     treeDoubt   = 80;
+    // Coordonnées des lieux par OpenStreetMap (Nominatim, Internet ; 09/12/2026). SeldonH s'identifie par l'adresse du
+    // projet dans le User-Agent (10/12/2026) ; l'adresse de contact est facultative : jamais exigée, proposée seulement
+    // au-delà de 50 recherches d'un coup (geo::kManyLookups).
+    bool    geoEnabled  = true;
+    QString geoContact;
     int     skillChars  = 6000;      // budget de texte des compétences injectées par question (≈ 1 700 tokens)
     QString skillsDir;               // dossier des compétences utilisateur
     QString curvesDir;               // dossier des courbes de référence de l'utilisateur (sous-dossiers 14C, F14C, AM)
@@ -169,6 +177,9 @@ struct AppSettings {
         a.showThinking = s.value("display/showThinking", a.showThinking).toBool();
         a.calcComment = std::clamp(s.value("gen/calcComment", a.calcComment).toInt(), 0, 2);
         a.skillChars  = s.value("skills/chars", a.skillChars).toInt();
+        a.treeDoubt   = std::clamp(s.value("decision/doubt", a.treeDoubt).toInt(), 0, 100);
+        a.geoEnabled  = s.value("geo/enabled", true).toBool();
+        a.geoContact  = s.value("geo/contact").toString().trimmed();
         a.skillsDir   = s.value("skills/dir", defaultSkillsDir()).toString();
         a.curvesDir   = s.value("curves/dir", defaultCurvesDir()).toString();
         a.useChronoModelCurves = s.value("curves/chronomodel", true).toBool();
@@ -206,6 +217,9 @@ struct AppSettings {
         s.setValue("r/rscript", rscriptPath);
         s.setValue("r/timeout", rTimeout);
         s.setValue("skills/chars", skillChars);
+        s.setValue("decision/doubt", treeDoubt);
+        s.setValue("geo/enabled", geoEnabled);
+        s.setValue("geo/contact", geoContact);
         s.setValue("skills/dir", skillsDir);
         s.setValue("curves/dir", curvesDir);
         s.setValue("curves/chronomodel", useChronoModelCurves);

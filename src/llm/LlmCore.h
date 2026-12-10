@@ -85,6 +85,10 @@ struct SamplingParams {
     // Grammaire GBNF (règle « root ») : la réponse est forcée dans ce langage, par exemple un identifiant parmi une liste
     // fermée (arbre de décision, 12/11/2026). Vide : aucune contrainte. Modèle local seulement (le distant l'ignore).
     std::string grammar;
+    // Choix fermés à noter (arbre de décision, 09/12/2026) : non vide, aucun texte n'est généré ; chaque choix est noté par
+    // la probabilité que le modèle l'écrive en entier puis s'arrête, et le plus probable est rendu comme réponse.
+    // GenStats::choiceProbs reçoit les probabilités, ramenées à une somme de 1. Modèle local seulement.
+    std::vector<std::string> choices;
 };
 
 struct GenStats {
@@ -107,6 +111,9 @@ struct GenStats {
     int         truncation = NotTruncated;
     int         tokenLimit = 0;          // limite de tokens appliquée à cette réponse
     std::string truncationDetail;        // message d'erreur du flux (StreamCut), sinon vide
+
+    // Notation des choix (SamplingParams::choices) : probabilité de chaque choix, même ordre, somme 1 ; vide sinon.
+    std::vector<double> choiceProbs;
 
     // Quota du fournisseur (modèle distant), lu dans les en-têtes de la réponse ; -1 = non communiqué.
     int rateTokensRemaining = -1, rateTokensLimit = -1;
@@ -174,6 +181,9 @@ private:
     std::string pieceOf(llama_token t) const;
     bool decodeTokens(const llama_token* tok, int n, std::string& err);
     llama_sampler* makeSampler(const SamplingParams& sp) const;
+    std::vector<llama_token> tokenizeText(const std::string& text) const;   // sans BOS ni balises spéciales
+    // Note les choix après le prompt déjà évalué (cached_ == prompt) ; le cache revient ensuite au prompt.
+    bool scoreChoices(const std::vector<std::string>& choices, std::vector<double>& probs, bool& stopped, std::string& err);
     void forgetCache();                  // vide le cache KV, cached_ et les points de reprise
 
     // --- Points de reprise (modèles récurrents / hybrides) ---
@@ -199,6 +209,11 @@ private:
     std::string          chatTemplate_;       // modèle Jinja embarqué dans le GGUF
     bool                 chatML_ = false;     // format ChatML géré en interne
     bool                 templateHasThinkSwitch_ = false;
+    // Gabarit Bailing 2/3 (Ling) : réflexion pilotée par « detailed thinking on|off » dans le message système, que le
+    // gabarit intégré de llama.cpp n'écrit pas quand il y a un message système (02/12/2026). Formaté par SeldonH.
+    bool                 bailing_ = false;
+    mutable bool         lastThinking_ = false;   // option du dernier prompt (formatPrefix doit produire le même préfixe)
+    std::string formatBailing(const std::vector<ChatMessage>& chat, size_t n, bool thinking, bool generation) const;
     std::vector<llama_token> cached_;         // tokens présents dans le cache KV (séquence 0)
     bool                 needCheckpoints_ = false;   // modèle récurrent ou hybride
     std::vector<Checkpoint> checkpoints_;     // ordre de création ; nTokens <= cached_.size()

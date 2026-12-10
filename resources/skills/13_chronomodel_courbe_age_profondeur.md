@@ -13,9 +13,11 @@ Une courbe âge-profondeur est un MODÈLE ChronoModel : écris le bloc « chrono
 - Réglages écrits par l'utilisateur : recopie-les (`"settings":{"tmin":…,"tmax":…,"step":…}`, « pas de recuit » → `"mcmc":{"anneal_recurrence":0}`).
 - Sans nom donné, nomme le niveau par sa profondeur (« 13 cm »).
 
-Tableau CSV de ChronoModel (ligne `Title;nom.chr`, puis `method;dating name/code;param a;param b;param c;Depth;Err depth`) :
+Fichier d'**import CSV actuel** de ChronoModel (une datation par ligne : `Event;méthode;nom;valeurs…`, méthode Gauss, 14C, TL/OSL, Unif ; les lignes de même Event forment un seul Event) : SeldonH le lit lui-même comme tableau (bloc « [Tableau courant] ») ; passe par l'outil `tableau` (fiche « Tableaux de datations »), ne recopie jamais ses lignes.
+
+Ancien tableau CSV de ChronoModel, sans colonne Event (ligne `Title;nom.chr`, puis `method;dating name/code;param a;param b;param c;Depth;Err depth`) :
 - une ligne = un événement avec UNE date ; nom de l'événement = titre sans « .chr » suivi de « -1 », « -2 »… dans l'ordre des lignes ; `name` du projet = titre sans « .chr » ;
 - `dating name/code` = `name` de la date (même s'il se répète) ;
-- Unif : a = min, b = max ; 14C : a = âge BP, b = erreur, c = courbe (`intcal20.14c` → `"curve":"intcal20"`) ; Gauss : a = âge, b = erreur ;
+- Unif : a = min, b = max ; 14C : a = âge BP, b = erreur, c = courbe (`intcal20.14c` → `"curve":"intcal20"`) ; Gauss : a = âge, b = erreur, c = mode (`none` ou vide = gaussienne directe ; `equation` suivi de a, b, c de g(t) = a·t² + b·t + c → `"mode":"eq","a":…,"b":…,"c":…` ; autre texte = courbe de Calib/Gauss → `"mode":"curve","curve":…`) ;
 - Depth → `depth` (tel quel, avec son signe, même toutes positives), Err depth → `depth_error` ; colonnes Depth présentes → `"curve":"age_depth"` et `"depth_sign":"as_given"` à la racine. Convention de ChronoModel : la profondeur la plus petite est l'Event le plus ancien (parfois 0 au fond, croissante avec le temps) ; les lignes peuvent être dans le désordre : l'ordre vient des profondeurs, pas des lignes.
 Recopie TOUTES les lignes, sans en omettre ni en inventer.

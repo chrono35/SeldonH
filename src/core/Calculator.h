@@ -44,6 +44,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 //                ReducVGP(lat; lon; D; I; latRef; lonRef) réduction de D et I par le VGP ; IGAD(lat) inclinaison du
 //                dipôle axial centré ; ReducGAD(I; lat; latRef) réduction de I par le GAD ; VADM(F [; σF]; lat),
 //                VDM(F [; σF]; I) en 10²² A·m² ; VADMtoF(m; lat) ; ReducVADM(F; lat; latRef) réduction de F.
+//                Réductions sans latRef (lonRef) : site de référence Paris, 48.856614° N, 2.3522219° E.
 //                Latitudes nord et longitudes est positives, angles en degrés, F en µT.
 //   angles       DMS(d [; m [; s [; signe]]]) degrés, minutes, secondes → degrés décimaux ; DDtoDMS(x) l'inverse (d, m, s affichés) ;
 //                rad(x) degrés → radians, deg(x) radians → degrés (« 45° en radians », « 1,2 rad en degrés ») ;
@@ -66,7 +67,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
 //                Les statistiques (moyenne, somme, min…) prennent les éléments d'un tableau ; sqrt, ln, ADtoBP… s'appliquent
 //                à chaque élément.
 //   graphiques   (30/11/2026) dans le panneau de graphiques : hist(x [; classes [; min; max]]) (classes 0 ou absentes :
-//                Freedman–Diaconis, sinon Sturges) ; courbe(x; y [; ey]) ou courbe(x; y; ex; ey) : trait et points, barres
+//                Freedman–Diaconis, sinon Sturges) ; arguments nommés (01/12/2026) : hist(x; h = largeur), hist(x; n = classes),
+//                min = …, max = … (seule fonction qui accepte « nom = valeur » dans ses arguments) ; courbe(x; y [; ey]) ou courbe(x; y; ex; ey) : trait et points, barres
 //                d'erreur (nombre ou liste, 0 pour aucune) ; nuage(…) : mêmes arguments, points seuls ; boxplot(a [; b…]) :
 //                une boîte par liste (quartiles de type 7, comme R ; moustaches à 1,5 × l'écart interquartile).
 #pragma once
@@ -87,6 +89,10 @@ public:
         double e = 0.0;
         QVector<double> m;
         int rows = 0, cols = 0;
+        // Scalaire « Value{ v, e } » : constructeur explicite (plus d'initialisation partielle d'agrégat, avertissement
+        // -Wmissing-field-initializers) ; explicit : pas de conversion implicite d'un double.
+        Value() = default;
+        explicit Value(double val, double err = 0.0) : v(val), e(err) {}
         bool isMat() const { return rows > 0; }
     };
 

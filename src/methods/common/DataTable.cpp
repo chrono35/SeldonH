@@ -271,6 +271,9 @@ QString valueAt(const Table& t, int row, int col, Role pseudo)
     if (col == -2) {
         if (pseudo == Role::Method) return t.requests[row].value("method").toString();
         if (pseudo == Role::Name) return t.requests[row].value("name").toString();
+        // Tableau sans colonne d'âge reconnue (fichier d'import de ChronoModel) : valeur lue par SeldonH.
+        if (pseudo == Role::Age && t.requests[row].contains("age")) return QString::number(t.requests[row].value("age").toDouble(), 'g', 15);
+        if (pseudo == Role::Error && t.requests[row].contains("error")) return QString::number(t.requests[row].value("error").toDouble(), 'g', 15);
         return {};
     }
     return col >= 0 && col < t.cells[row].size() ? clean(t.cells[row][col]) : QString();
@@ -569,8 +572,486 @@ bool looksLikeTable(const QString& text, int* start, int* length)
 
 bool isChronoModelImport(const QString& text)
 {
-    static const QRegularExpression csvHeader(QStringLiteral(R"(\bmethod\s*[;,\t]\s*dating\s+name)"), CI);
+    // En début de ligne seulement : l'en-tête commenté d'un export récent (« #Event name;method;dating name/code;… ») est le
+    // format d'import actuel, lu par parseChronoModelCsv.
+    static const QRegularExpression csvHeader(QStringLiteral(R"((?:^|\n)\s*method\s*[;,\t]\s*dating\s+name)"), CI);
     return csvHeader.match(text).hasMatch();
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Format d'import CSV de ChronoModel (ImportDataView::browse, Date::fromCSV et fromCSV des plugins, ChronoModel 3.x ;
+// relevé dans le code de ChronoModel le 08/12/2026, à la demande de Philippe : « il manque au moins la première colonne
+// qui est le nom de l'Event »).
+namespace {
+
+// Nom de plugin de ChronoModel (sans casse, comme PluginManager::getPluginFromName ; « C14 » accepté comme ImportDataView).
+QString cmMethod(const QString& cell)
+{
+    static const QHash<QString, QString> m = { { "14c", "c14" }, { "c14", "c14" }, { "f14c", "f14c" }, { "gauss", "gauss" },
+                                               { "tl/osl", "tl" }, { "unif", "unif" }, { "am", "am" }, { "density", "density" },
+                                               { "bound", "bound" } };
+    return m.value(clean(cell).toLower());
+}
+
+QString cmPluginName(const QString& method)
+{
+    static const QHash<QString, QString> m = { { "c14", "14C" }, { "f14c", "F14C" }, { "gauss", "Gauss" }, { "tl", "TL/OSL" },
+                                               { "unif", "Unif" }, { "am", "AM" }, { "density", "Density" }, { "bound", "Bound" } };
+    return m.value(method);
+}
+
+bool cmComment(const QString& cell)
+{
+    const QString c = clean(cell);
+    return c.startsWith(QLatin1Char('#')) || c.startsWith(QLatin1String("//"));
+}
+
+// Lignes « Title… » et « Structure… » d'un export de ChronoModel.
+bool cmMeta(const QString& cell)
+{
+    const QString c = text::fold(clean(cell));
+    return c.startsWith(QLatin1String("title")) || c.startsWith(QLatin1String("structure"));
+}
+
+bool strictNumber(const QString& cell, double& v)
+{
+    static const QRegularExpression re(QStringLiteral(R"(^[-+]?\d+(?:[.,]\d+)?(?:[eE][-+]?\d+)?$)"));
+    const QString c = clean(cell);
+    if (!re.match(c).hasMatch()) return false;
+    bool ok = false;
+    v = QString(c).replace(QLatin1Char(','), QLatin1Char('.')).toDouble(&ok);
+    return ok && std::isfinite(v);
+}
+
+bool rowIsEmpty(const QStringList& row)
+{
+    for (const QString& c : row) if (!clean(c).isEmpty()) return false;
+    return true;
+}
+
+// Ligne d'en-tête d'un tableau ordinaire (« Nom;Méthode;Âge;Erreur ») : au moins deux rôles connus dont une valeur.
+bool ordinaryHeader(const QStringList& row)
+{
+    int known = 0;
+    bool value = false;
+    for (const QString& h : row) {
+        const Role r = roleOf(h);
+        if (r != Role::Other) ++known;
+        value = value || isValueRole(r);
+    }
+    return known >= 2 && value;
+}
+
+// Décalage (wiggle) lu comme Date::fromCSV de ChronoModel : type exact « fixed », « range » ou « gaussian », puis deux valeurs.
+QJsonObject cmWiggle(const QStringList& d, int at)
+{
+    if (at >= d.size()) return {};
+    const QString type = clean(d.value(at));
+    double v1 = 0, v2 = 0;
+    const bool ok1 = strictNumber(d.value(at + 1), v1), ok2 = strictNumber(d.value(at + 2), v2);
+    if (type == QLatin1String("fixed") && ok1 && v1 != 0) return { { "type", "fixed" }, { "value", v1 } };
+    if (type == QLatin1String("range") && ok1 && ok2 && v1 < v2) return { { "type", "range" }, { "min", v1 }, { "max", v2 } };
+    if (type == QLatin1String("gaussian") && ok1 && ok2 && v2 > 0) return { { "type", "gaussian" }, { "mean", v1 }, { "error", v2 } };
+    return {};
+}
+
+bool isWiggleKeyword(const QString& cell)
+{
+    const QString c = clean(cell);
+    return c == QLatin1String("fixed") || c == QLatin1String("range") || c == QLatin1String("gaussian");
+}
+
+// Une ligne (à partir du nom de la date : d[0] = nom, d[1]… = valeurs du plugin) → datation au format de SeldonH.
+// `kind` : remarque de lecture à regrouper (« gauss_sans_mode », « gauss_eq_decalage »).
+QJsonObject cmRequest(const QString& method, const QStringList& d, QString& problem, QString& kind)
+{
+    problem.clear();
+    kind.clear();
+    QJsonObject o{ { "method", method } };
+    const QString name = clean(d.value(0));
+    if (!name.isEmpty()) o["name"] = name;
+    double v1 = 0, v2 = 0, v3 = 0;
+    const bool ok1 = strictNumber(d.value(1), v1), ok2 = strictNumber(d.value(2), v2);
+    if (method == QLatin1String("bound")) {
+        problem = QStringLiteral("borne (Bound) de ChronoModel%1 : pas une datation")
+                      .arg(ok1 || strictNumber(d.value(0), v1) ? QStringLiteral(" à %1").arg(QString::number(v1, 'g', 12)) : QString());
+        return {};
+    }
+    if (method == QLatin1String("am") || method == QLatin1String("density")) {
+        problem = QStringLiteral("méthode %1 : lecture du format CSV de ChronoModel non prise en charge par SeldonH (ligne gardée)")
+                      .arg(cmPluginName(method));
+        return {};
+    }
+    if (method == QLatin1String("unif")) {
+        if (!ok1 || !ok2) { problem = QStringLiteral("bornes min et max manquantes"); return {}; }
+        if (v1 >= v2) { problem = QStringLiteral("min ≥ max (ChronoModel rejette la ligne)"); return {}; }
+        o["min"] = v1; o["max"] = v2;
+        if (const QJsonObject w = cmWiggle(d, 4); !w.isEmpty()) o["wiggle"] = w;
+        return o;
+    }
+    if (!ok1) { problem = method == QLatin1String("f14c") ? QStringLiteral("valeur F14C manquante") : QStringLiteral("âge manquant"); return {}; }
+    if (!ok2 || v2 <= 0) { problem = QStringLiteral("erreur nulle ou manquante (ChronoModel rejette la ligne)"); return {}; }
+    if (method == QLatin1String("f14c")) {
+        o["f14c"] = v1; o["error"] = v2;
+        if (const QString c = curveOf(d.value(3)); !c.isEmpty()) o["curve"] = c;
+        return o;
+    }
+    o["age"] = v1; o["error"] = v2;
+    if (method == QLatin1String("tl")) {
+        if (!strictNumber(d.value(3), v3)) { problem = QStringLiteral("année de mesure manquante (TL/OSL)"); return {}; }
+        o["ref_year"] = v3;
+        return o;
+    }
+    if (method == QLatin1String("c14")) {
+        if (const QString c = curveOf(d.value(3)); !c.isEmpty()) o["curve"] = c;
+        double dr = 0, dre = 0;
+        const bool hasDr = strictNumber(d.value(4), dr), hasDre = strictNumber(d.value(5), dre);
+        if ((hasDr && dr != 0) || (hasDre && dre != 0)) { o["delta_r"] = dr; o["delta_r_error"] = dre; o["has_delta_r"] = true; }
+        if (const QJsonObject w = cmWiggle(d, 6); !w.isEmpty()) o["wiggle"] = w;
+        return o;
+    }
+    // Gauss : colonne « mode » (d[3]) : none / vide, equation (a ; b ; c), ou nom d'une courbe de Calib/Gauss.
+    const QString mode = clean(d.value(3));
+    const QString fm = mode.toLower();
+    double a = 0, b = 0, c = 0;
+    if (fm.isEmpty() || fm == QLatin1String("none")) {
+        o["mode"] = "none";
+        if (const QJsonObject w = cmWiggle(d, 4); !w.isEmpty()) o["wiggle"] = w;
+    } else if (fm == QLatin1String("equation")) {
+        if (!(strictNumber(d.value(4), a) && strictNumber(d.value(5), b) && strictNumber(d.value(6), c))) {
+            problem = QStringLiteral("équation : coefficients a, b, c manquants"); return {};
+        }
+        if (a == 0 && b == 0) { problem = QStringLiteral("équation g(t) = c constante (a = b = 0) : refusée par ChronoModel"); return {}; }
+        o["mode"] = "eq"; o["a"] = a; o["b"] = b; o["c"] = c;
+        // ChronoModel lit le décalage juste après la colonne « mode » (csvMinColumns du plugin Gauss), c.-à-d. sur « a » :
+        // un décalage écrit après c est ignoré à l'import.
+        if (isWiggleKeyword(d.value(7))) kind = QStringLiteral("gauss_eq_decalage");
+    } else if (strictNumber(d.value(3), a) && strictNumber(d.value(4), b) && strictNumber(d.value(5), c)) {
+        // Colonne « mode » absente (« GAUSS;nom;âge;erreur;0;1;0 ») : a ; b ; c d'une équation. ChronoModel, lui, lirait
+        // « 0 » comme le nom d'une courbe.
+        kind = QStringLiteral("gauss_sans_mode");
+        if (a == 0 && b == 0) { problem = QStringLiteral("équation g(t) = c constante (a = b = 0)"); return {}; }
+        if (a == 0 && b == 1 && c == 0) o["mode"] = "none";
+        else { o["mode"] = "eq"; o["a"] = a; o["b"] = b; o["c"] = c; }
+    } else {
+        o["mode"] = "curve";
+        o["curve"] = mode;
+        if (const QJsonObject w = cmWiggle(d, 4); !w.isEmpty()) o["wiggle"] = w;
+    }
+    return o;
+}
+
+// Texte → enregistrements, séparateur donné ; guillemets du CSV (en début de cellule) : séparateur et fins de ligne
+// gardés dans la cellule (en-têtes commentés de ChronoModel sur plusieurs lignes).
+QVector<QStringList> csvRecords(const QString& text, QChar sep, QVector<int>* lineNumbers)
+{
+    QVector<QStringList> out;
+    QStringList cells;
+    QString cur;
+    bool quoted = false, atStart = true;
+    int line = 1, recordLine = 1;
+    auto endCell = [&] { cells << cur; cur.clear(); atStart = true; };
+    auto endRecord = [&] {
+        endCell();
+        out << cells;
+        if (lineNumbers) *lineNumbers << recordLine;
+        cells.clear();
+        recordLine = line;
+    };
+    for (int i = 0; i < text.size(); ++i) {
+        const QChar ch = text[i];
+        if (quoted) {
+            if (ch == QLatin1Char('"')) {
+                if (i + 1 < text.size() && text[i + 1] == QLatin1Char('"')) { cur += ch; ++i; }
+                else quoted = false;
+            } else {
+                if (ch == QLatin1Char('\n')) ++line;
+                if (ch != QLatin1Char('\r')) cur += ch;
+            }
+            continue;
+        }
+        if (ch == QLatin1Char('"') && atStart && cur.trimmed().isEmpty()) { quoted = true; cur.clear(); atStart = false; continue; }
+        if (ch == sep) { endCell(); continue; }
+        if (ch == QLatin1Char('\r') || ch == QLatin1Char('\n')) {
+            if (ch == QLatin1Char('\r') && i + 1 < text.size() && text[i + 1] == QLatin1Char('\n')) ++i;
+            ++line;
+            endRecord();
+            continue;
+        }
+        cur += ch;
+        if (!ch.isSpace()) atStart = false;
+    }
+    if (!cur.isEmpty() || !cells.isEmpty()) endRecord();
+    return out;
+}
+
+// Nombre au format du fichier : décimale donnée, sans zéros inutiles (« 1015.53 », « 1015,53 », « 1000 »).
+QString cmNumber(double v, QChar decimal)
+{
+    QString s = QString::number(v, 'f', 6);
+    if (s.contains(QLatin1Char('.'))) {
+        while (s.endsWith(QLatin1Char('0'))) s.chop(1);
+        if (s.endsWith(QLatin1Char('.'))) s.chop(1);
+    }
+    if (s == QLatin1String("-0")) s = QStringLiteral("0");
+    if (decimal != QLatin1Char('.')) s.replace(QLatin1Char('.'), decimal);
+    return s;
+}
+
+} // namespace
+
+Table chronoModelCsvFromGrid(const QVector<QStringList>& grid, const QString& source, QString* error, const QVector<int>& lineNumbers)
+{
+    Table t;
+    t.source = source;
+    auto fail = [&](const QString& why) { if (error) *error = why; return Table(); };
+    // Lignes de datations : méthode en 2e colonne (Event en 1re), ou en 1re colonne (sans Event).
+    enum Kind { Skip, Junk, WithEvent, NoEvent };
+    QVector<Kind> kinds(grid.size(), Skip);
+    int recognized = 0, considered = 0;
+    for (int r = 0; r < grid.size(); ++r) {
+        const QStringList& row = grid[r];
+        if (rowIsEmpty(row) || cmComment(row.value(0)) || cmMeta(row.value(0))) continue;
+        const QString f0 = text::fold(clean(row.value(0))), f1 = text::fold(clean(row.value(1)));
+        if (f0 == QLatin1String("method") && f1.startsWith(QLatin1String("dating name")))
+            return fail(QStringLiteral("ancien en-tête « method;dating name » (tableau âge-profondeur, lu par l'assistant)"));
+        ++considered;
+        if (row.size() >= 3 && !cmMethod(row.value(1)).isEmpty()) { kinds[r] = WithEvent; ++recognized; }
+        else if (row.size() >= 3 && !cmMethod(row.value(0)).isEmpty()) { kinds[r] = NoEvent; ++recognized; }
+        else {
+            if (recognized == 0 && ordinaryHeader(row))
+                return fail(QStringLiteral("en-tête de tableau ordinaire (« %1 ») : pas le format d'import de ChronoModel")
+                                .arg(QStringList(row.mid(0, 4)).join(QStringLiteral(" ; "))));
+            kinds[r] = Junk;
+        }
+    }
+    if (recognized == 0) return fail(QStringLiteral("aucune ligne « Event ; méthode ; nom ; … » (méthode : Gauss, 14C, TL/OSL, Unif…)"));
+    if (recognized * 10 < considered * 6)
+        return fail(QStringLiteral("trop de lignes hors format (%1 lignes de datations sur %2)").arg(recognized).arg(considered));
+
+    t.chronoModelCsv = true;
+    int width = 0;
+    QVector<QStringList> rows;
+    QVector<int> srcLines;
+    int noEvent = 0, curveCols = 0, junk = 0;
+    for (int r = 0; r < grid.size(); ++r) {
+        if (kinds[r] == Junk) { ++junk; continue; }
+        if (kinds[r] != WithEvent && kinds[r] != NoEvent) continue;
+        QStringList row = grid[r];
+        for (QString& c : row) c = clean(c);
+        if (kinds[r] == NoEvent) { row.prepend(QString()); ++noEvent; }
+        // Commentaire en fin de ligne (« // … », « # … ») : ChronoModel l'autorise ; la ligne s'arrête là.
+        for (int c = 3; c < row.size(); ++c) if (cmComment(row[c])) { row = row.mid(0, c); break; }
+        bool curve = false;
+        for (int c = 15; c < row.size(); ++c) curve = curve || !row[c].isEmpty();
+        if (curve) ++curveCols;
+        while (!row.isEmpty() && row.last().isEmpty()) row.removeLast();
+        width = std::max(width, int(row.size()));
+        rows << row;
+        srcLines << (lineNumbers.size() > r ? lineNumbers[r] : r + 1);
+    }
+    t.headers = QStringList{ QStringLiteral("Event"), QStringLiteral("Méthode"), QStringLiteral("Nom") };
+    t.roles = QVector<Role>{ Role::Other, Role::Method, Role::Name };
+    for (int c = 3; c < width; ++c) { t.headers << QStringLiteral("Valeur %1").arg(c - 2); t.roles << Role::Other; }
+    QHash<QString, int> kindCount;
+    QHash<QString, QStringList> kindNames;
+    for (int i = 0; i < rows.size(); ++i) {
+        QStringList row = rows[i];
+        while (row.size() < t.headers.size()) row << QString();
+        const QString method = cmMethod(row[1]);
+        QString problem, kind;
+        const QJsonObject rq = cmRequest(method, row.mid(2), problem, kind);
+        if (!kind.isEmpty()) { ++kindCount[kind]; kindNames[kind] << QString::number(i + 1); }
+        t.cells << row;
+        t.sourceLines << srcLines[i];
+        t.requests << rq;
+        t.problems << problem;
+    }
+    t.headerLine = 0;
+    auto rowList = [](const QStringList& l) {
+        return l.size() > 6 ? QStringLiteral("%1 … %2").arg(l.mid(0, 3).join(QStringLiteral(", ")), l.last()) : l.join(QStringLiteral(", "));
+    };
+    t.notes << QStringLiteral("format d'import CSV de ChronoModel : colonnes Event, Méthode, Nom, puis les valeurs du plugin");
+    if (noEvent > 0)
+        t.notes << QStringLiteral("⚠ %1 ligne(s) sans colonne Event (méthode en 1re colonne) : ChronoModel attend le nom de l'Event en "
+                                  "1re colonne et ne peut pas importer ces lignes telles quelles ; l'export CSV de SeldonH l'ajoute")
+                       .arg(noEvent);
+    if (kindCount.value("gauss_sans_mode") > 0)
+        t.notes << QStringLiteral("⚠ %1 date(s) gaussienne(s) sans colonne « mode » (lignes %2) : « a ; b ; c » lus comme l'équation "
+                                  "g(t) = a·t² + b·t + c, « 0 ; 1 ; 0 » = gaussienne directe (mode none). ChronoModel, lui, lirait la "
+                                  "première valeur comme le nom d'une courbe : l'export CSV de SeldonH écrit le mode")
+                       .arg(kindCount.value("gauss_sans_mode")).arg(rowList(kindNames.value("gauss_sans_mode")));
+    if (kindCount.value("gauss_eq_decalage") > 0)
+        t.notes << QStringLiteral("⚠ %1 date(s) gaussienne(s) par équation avec un décalage (lignes %2) : ChronoModel lit le décalage juste "
+                                  "après la colonne « mode », donc sur « a » ; écrit après c, il est ignoré à l'import (non repris ici)")
+                       .arg(kindCount.value("gauss_eq_decalage")).arg(rowList(kindNames.value("gauss_eq_decalage")));
+    if (curveCols > 0)
+        t.notes << QStringLiteral("%1 ligne(s) avec des colonnes de courbe (X_Inc_Depth, Y_Declinaison…) : gardées dans le tableau, "
+                                  "non utilisées par SeldonH").arg(curveCols);
+    if (junk > 0) t.notes << QStringLiteral("%1 ligne(s) hors format ignorée(s), comme le fait ChronoModel").arg(junk);
+    return t;
+}
+
+Table parseChronoModelCsv(const QString& text, const QString& source, QString* error)
+{
+    // Séparateur : celui qui donne le plus de lignes « Event ; méthode ; … » (ou « méthode ; nom ; … »).
+    const QStringList lines = text.split(QRegularExpression(QStringLiteral("\r\n|\n|\r")));
+    QChar best;
+    int bestN = 0;
+    for (const QChar s : { QLatin1Char(';'), QLatin1Char('\t'), QLatin1Char(',') }) {
+        int n = 0;
+        for (const QString& l : lines) {
+            const QStringList f = l.split(s);
+            if (f.size() >= 3 && !cmComment(f[0]) && (!cmMethod(f[1]).isEmpty() || !cmMethod(f[0]).isEmpty())) ++n;
+        }
+        if (n > bestN) { bestN = n; best = s; }
+    }
+    if (bestN == 0) {
+        if (error) *error = QStringLiteral("aucune ligne « Event ; méthode ; nom ; … » (méthode : Gauss, 14C, TL/OSL, Unif…)");
+        return Table();
+    }
+    QVector<int> lineNo;
+    const QVector<QStringList> grid = csvRecords(text, best, &lineNo);
+    Table t = chronoModelCsvFromGrid(grid, source, error, lineNo);
+    if (!t.isValid()) return t;
+    t.csvSeparator = best;
+    // Décimale : « . » avec le séparateur « , » ; sinon celle des valeurs du fichier (« , » par défaut, réglage français
+    // de ChronoModel).
+    int comma = 0, dot = 0;
+    static const QRegularExpression dc(QStringLiteral(R"(^[-+]?\d+,\d+$)")), dd(QStringLiteral(R"(^[-+]?\d+\.\d+$)"));
+    for (const QStringList& r : std::as_const(t.cells))
+        for (int c = 3; c < r.size(); ++c) { if (dc.match(r[c]).hasMatch()) ++comma; else if (dd.match(r[c]).hasMatch()) ++dot; }
+    t.csvDecimal = best == QLatin1Char(',') ? QLatin1Char('.') : (dot > comma ? QLatin1Char('.') : QLatin1Char(','));
+    if (!t.notes.isEmpty())
+        t.notes[0] = QStringLiteral("format d'import CSV de ChronoModel (séparateur « %1 », décimale « %2 ») : colonnes Event, Méthode, Nom, "
+                                    "puis les valeurs du plugin")
+                         .arg(best == QLatin1Char('\t') ? QStringLiteral("tabulation") : QString(best), QString(t.csvDecimal));
+    return t;
+}
+
+ChronoCsv toChronoModelCsv(const Table& t, const QVector<int>& rows, const QString& event, const QString& groupBy, const QString& separator)
+{
+    ChronoCsv R;
+    // Séparateurs.
+    QChar sep, dec;
+    const QString s = text::fold(separator.trimmed());
+    if (s == QLatin1String(",") || s == QLatin1String("virgule") || s == QLatin1String("comma")) sep = QLatin1Char(',');
+    else if (s == QLatin1String(";") || s.startsWith(QLatin1String("point-virgule")) || s.startsWith(QLatin1String("point virgule"))
+             || s == QLatin1String("semicolon")) sep = QLatin1Char(';');
+    else if (s == QLatin1String("\\t") || s == QLatin1String("\t") || s.startsWith(QLatin1String("tab"))) sep = QLatin1Char('\t');
+    if (sep.isNull() && t.chronoModelCsv && !t.csvSeparator.isNull()) { sep = t.csvSeparator; dec = t.csvDecimal; }
+    if (sep.isNull()) sep = QLatin1Char(';');
+    if (dec.isNull()) dec = sep == QLatin1Char(',') ? QLatin1Char('.') : QLatin1Char(',');
+    R.separator = sep;
+    R.decimal = dec;
+    auto num = [&](double v) { return cmNumber(v, dec); };
+    auto safe = [&](QString x) {                      // ChronoModel ne lit pas les guillemets : pas de séparateur dans un nom
+        x.replace(sep, QLatin1Char(' ')).replace(QLatin1Char('\n'), QLatin1Char(' ')).replace(QLatin1Char('\r'), QLatin1Char(' '));
+        x = x.simplified();
+        while (x.startsWith(QLatin1Char('#')) || x.startsWith(QLatin1Char('/'))) x.remove(0, 1);   // pas un commentaire
+        return x.trimmed();
+    };
+
+    int gcol = -1;
+    if (event.trimmed().isEmpty() && !groupBy.trimmed().isEmpty()) {
+        Role p;
+        gcol = columnFor(t, groupBy, &p);
+        if (gcol < 0) R.notes << QStringLiteral("colonne « %1 » absente du tableau : un Event par ligne").arg(groupBy);
+    }
+    static const QRegularExpression onlyNumber(QStringLiteral(R"(^[-+]?\d+(?:[.,]\d+)?$)"));
+    QSet<QString> eventsSeen;
+    QHash<QString, int> perRowNames;                  // un Event par ligne : noms rendus uniques
+    int renamed = 0;
+    QStringList out;
+    out << QStringLiteral("# Fichier d'import CSV de ChronoModel écrit par SeldonH : Event, méthode, nom de la date, valeurs du plugin "
+                          "(séparateur « %1 », décimale « %2 », à régler dans les préférences de ChronoModel)")
+               .arg(sep == QLatin1Char('\t') ? QStringLiteral("tabulation") : QString(sep), QString(dec));
+    for (int r : rows) {
+        if (r < 0 || r >= t.requests.size()) continue;
+        const QJsonObject d = t.requests[r];
+        const QString label = QStringLiteral("ligne %1%2").arg(r + 1)
+                                  .arg(d.contains("name") ? QStringLiteral(" (%1)").arg(d.value("name").toString()) : QString());
+        if (d.isEmpty()) { R.skipped << QStringLiteral("%1 : %2").arg(label, t.problems.value(r)); continue; }
+        const QString m = d.value("method").toString();
+        const QString name = safe(d.contains("name") ? d.value("name").toString() : QStringLiteral("ligne %1").arg(r + 1));
+
+        QStringList cols;
+        bool wiggleAfter = true;
+        if (m == QLatin1String("gauss")) {
+            cols << num(d.value("age").toDouble()) << num(d.value("error").toDouble());
+            const QString mode = d.value("mode").toString();
+            if (mode == QLatin1String("eq")) {
+                cols << QStringLiteral("equation") << num(d.value("a").toDouble()) << num(d.value("b").toDouble()) << num(d.value("c").toDouble());
+                if (d.contains("wiggle")) {
+                    R.notes << QStringLiteral("%1 : gaussienne par équation avec décalage — ChronoModel lit le décalage sur la colonne « a » "
+                                              "et l'ignore à l'import : à saisir dans ChronoModel").arg(label);
+                    wiggleAfter = false;
+                }
+            } else if (mode == QLatin1String("curve") && !d.value("curve").toString().trimmed().isEmpty()) {
+                cols << safe(d.value("curve").toString());
+            } else {
+                cols << QStringLiteral("none");
+            }
+        } else if (m == QLatin1String("c14")) {
+            QString c = d.value("curve").toString().trimmed().toLower();
+            if (c.isEmpty()) c = QStringLiteral("intcal20");
+            if (!c.endsWith(QLatin1String(".14c"))) c += QStringLiteral(".14c");
+            cols << num(d.value("age").toDouble()) << num(d.value("error").toDouble()) << safe(c)
+                 << num(d.value("delta_r").toDouble()) << num(d.value("delta_r_error").toDouble());
+        } else if (m == QLatin1String("f14c")) {
+            QString c = d.value("curve").toString().trimmed().toLower();
+            if (c.isEmpty()) {
+                c = QStringLiteral("bomb21nhz1");
+                R.notes << QStringLiteral("%1 : F14C sans courbe, bomb21nhz1 écrite (comme pour le .chr)").arg(label);
+            }
+            if (!c.endsWith(QLatin1String(".14c"))) c += QStringLiteral(".14c");
+            cols << num(d.value("f14c").toDouble()) << num(d.value("error").toDouble()) << safe(c);
+        } else if (m == QLatin1String("tl")) {
+            cols << num(d.value("age").toDouble()) << num(d.value("error").toDouble()) << num(d.value("ref_year").toDouble());
+            if (d.contains("wiggle")) {
+                R.notes << QStringLiteral("%1 : décalage non importable pour TL/OSL dans ChronoModel, non écrit").arg(label);
+                wiggleAfter = false;
+            }
+        } else if (m == QLatin1String("unif")) {
+            cols << num(d.value("min").toDouble()) << num(d.value("max").toDouble()) << QString();
+        } else {
+            R.skipped << QStringLiteral("%1 : %2 non exportable au format CSV de ChronoModel (à passer par le modèle .chr)")
+                             .arg(label, methodTitle(m));
+            continue;
+        }
+        if (wiggleAfter && d.value("wiggle").isObject()) {
+            const QJsonObject w = d.value("wiggle").toObject();
+            const QString wt = w.value("type").toString();
+            if (wt == QLatin1String("fixed")) cols << QStringLiteral("fixed") << num(w.value("value").toDouble());
+            else if (wt == QLatin1String("range")) cols << QStringLiteral("range") << num(w.value("min").toDouble()) << num(w.value("max").toDouble());
+            else if (wt == QLatin1String("gaussian")) cols << QStringLiteral("gaussian") << num(w.value("mean").toDouble()) << num(w.value("error").toDouble());
+        }
+        while (!cols.isEmpty() && cols.last().isEmpty()) cols.removeLast();
+
+        // Event.
+        QString ev;
+        if (!event.trimmed().isEmpty()) ev = safe(event);
+        else if (gcol >= 0) {
+            const QString v = clean(t.cells[r].value(gcol));
+            ev = v.isEmpty() ? QStringLiteral("sans %1").arg(t.headers[gcol]) : (onlyNumber.match(v).hasMatch() ? QStringLiteral("%1 %2").arg(t.headers[gcol], v) : v);
+            ev = safe(ev);
+        } else if (t.chronoModelCsv && !clean(t.cells[r].value(0)).isEmpty()) ev = safe(t.cells[r].value(0));
+        else {
+            ev = name;
+            const int n = ++perRowNames[ev.toLower()];
+            if (n > 1) { ev = QStringLiteral("%1 (%2)").arg(ev).arg(n); ++renamed; }
+        }
+        if (ev.isEmpty()) ev = QStringLiteral("Event %1").arg(r + 1);
+        eventsSeen.insert(ev.toLower());
+        out << (QStringList{ ev, cmPluginName(m), name } + cols).join(sep);
+        ++R.lines;
+    }
+    if (renamed > 0)
+        R.notes << QStringLiteral("%1 nom(s) de date répété(s) : Event suffixé « (2) », « (3) »… (ChronoModel réunit dans un seul Event les "
+                                  "lignes de même nom d'Event)").arg(renamed);
+    R.events = int(eventsSeen.size());
+    R.text = out.join(QLatin1Char('\n')) + QLatin1Char('\n');
+    return R;
 }
 
 void setCurrent(const Table& t) { g_current = t; g_has = t.isValid(); }
@@ -741,7 +1222,8 @@ QString summaryHtml(const Table& t)
     for (int r = 0; r < t.cells.size(); ++r) all << r;
     h += rowsHtml(t, all, 30);
     h += QStringLiteral("<p><i>Vous pouvez demander : « extrais les 14C », « date les TL du tableau », « fais un événement avec les "
-                        "lignes 2 à 5 », « un modèle ChronoModel avec un événement par US »…</i></p>");
+                        "lignes 2 à 5 », « un modèle ChronoModel avec un événement par US », « transforme le tableau en CSV pour "
+                        "ChronoModel »…</i></p>");
     return h;
 }
 
@@ -768,9 +1250,11 @@ QString digest(const Table& t, int budget)
     if (!bad.isEmpty()) s += QStringLiteral("Lignes non datables : %1.\n").arg(bad.mid(0, 10).join(QStringLiteral(", ")));
     // Avertissements de lecture (« ⚠ Cellules fusionnées… ») : le modèle d'IA doit les relayer et ne rien calculer.
     for (const QString& n : t.notes)
-        if (n.startsWith(QChar(0x26A0)))
+        if (n.startsWith(QChar(0x26A0)) && n.contains(QStringLiteral("fusionn")))
             s += QStringLiteral("%1. CONSIGNE : dis-le à l'utilisateur et demande-lui de refaire le tableau sans fusion ; ne lance "
                                 "aucun calcul ni modèle avec ce tableau et ne devine pas les valeurs des cases vides.\n").arg(n);
+        else if (n.startsWith(QChar(0x26A0)))           // autre avertissement de lecture (format d'import de ChronoModel…)
+            s += QStringLiteral("Remarque de lecture, à signaler à l'utilisateur : %1.\n").arg(n.mid(1).trimmed());
     // Lignes (dans le budget) : pour choisir par nom ou par valeur. Le modèle ne les recopie jamais.
     QString rows;
     for (int r = 0; r < t.cells.size(); ++r) {
@@ -781,9 +1265,11 @@ QString digest(const Table& t, int budget)
         rows += line;
     }
     if (!rows.isEmpty()) s += QStringLiteral("Lignes (pour choisir ; ne les recopie pas) :\n") + rows;
-    s += QStringLiteral("Pour extraire, dater, regrouper (événement, combinaison) ou faire un modèle ChronoModel avec des lignes de ce tableau : "
+    s += QStringLiteral("Pour extraire, dater, regrouper (événement, combinaison), faire un modèle ChronoModel ou écrire le fichier d'import "
+                        "CSV de ChronoModel (action chronomodel_csv) avec des lignes de ce tableau : "
                         "outil « tableau » ou bloc calcul {\"method\":\"table\",\"action\":…} avec une sélection (fiche « Tableaux de "
-                        "datations ») ; SeldonH prend les valeurs dans le tableau. N'écris jamais les valeurs du tableau toi-même.]\n");
+                        "datations ») ; SeldonH prend les valeurs dans le tableau. N'écris jamais les valeurs du tableau toi-même, ni en "
+                        "liste, ni en CSV, ni dans un bloc chronomodel.]\n");
     return s;
 }
 
@@ -842,6 +1328,28 @@ QJsonObject requestFromQuestion(const QString& question)
     QJsonArray ms;
     for (const auto& p : methods) if (p.first.match(q).hasMatch() && !ms.contains(p.second)) ms.append(p.second);
     if (!ref.match(q).hasMatch() && ms.isEmpty()) return {};
+
+    // « Transforme le tableau en tableau insérable par CSV dans ChronoModel », « exporte en CSV pour ChronoModel » : fichier
+    // d'import de ChronoModel écrit par SeldonH (08/12/2026), jamais recopié par le modèle de langage.
+    static const QRegularExpression csvAsk(QStringLiteral(R"(\bcsv\b)"));
+    static const QRegularExpression cmAsk(QStringLiteral(R"(\b(chronomodel|chrono model|import\w*|inser\w*)\b)"));
+    if (csvAsk.match(q).hasMatch() && cmAsk.match(q).hasMatch()) {
+        QString rest = q;
+        rest.remove(QRegularExpression(QStringLiteral(R"(\b(par|en|au format|format|pour|dans|vers)\s+(un\s+)?(fichier\s+)?csv\b)")));
+        rest.remove(QRegularExpression(QStringLiteral(R"(\b(separateur|separe\w*|avec des|avec)\s+(des\s+)?(points?.virgules?|virgules?|tabulations?)\b)")));
+        rest.remove(QRegularExpression(QStringLiteral(R"(\b(dans|en)\s+(un|1)\s+(seul\s+)?(event|evenement)\b)")));
+        if (other.match(rest).hasMatch()) return {};                    // sélection à traduire : par le modèle
+        QJsonObject o{ { "method", "table" }, { "action", "chronomodel_csv" } };
+        if (!ms.isEmpty()) o["methods"] = ms;
+        if (QRegularExpression(QStringLiteral(R"(\bpoints?.virgules?\b)")).match(q).hasMatch()) o["separator"] = QStringLiteral(";");
+        else if (QRegularExpression(QStringLiteral(R"(\bvirgules?\b|\bcomma\b)")).match(q).hasMatch()) o["separator"] = QStringLiteral(",");
+        else if (QRegularExpression(QStringLiteral(R"(\btabulations?\b|\btab\b)")).match(q).hasMatch()) o["separator"] = QStringLiteral("tab");
+        if (QRegularExpression(QStringLiteral(R"(\b(dans|en)\s+(un|1)\s+(seul\s+)?(event|evenement)\b|\bun seul (event|evenement)\b)")).match(q).hasMatch()) {
+            const auto nm = QRegularExpression(QStringLiteral("«\\s*([^»]+?)\\s*»|\"([^\"]+)\"")).match(question);
+            o["event"] = nm.hasMatch() ? (nm.captured(1).isEmpty() ? nm.captured(2) : nm.captured(1)) : QStringLiteral("Event1");
+        }
+        return o;
+    }
     if (other.match(q).hasMatch()) return {};                           // autres critères : le modèle traduit la sélection
 
     QString action;

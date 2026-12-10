@@ -46,6 +46,10 @@ namespace seldon {
 namespace {
 
 constexpr double kDeg = 3.14159265358979323846 / 180.0;
+// Site de référence par défaut des réductions archéomagnétiques (Philippe, 08/12/2026) : Paris, comme les courbes par
+// défaut (GAL2002sph2014 pour I et D, EurW_2017 pour F). Latitude Nord, longitude Est, en degrés décimaux.
+constexpr double kParisLat = 48.856614;
+constexpr double kParisLon = 2.3522219;
 constexpr double kEarthR = 6.3712e6;          // rayon terrestre de référence (m)
 
 // Angle écrit en degrés, minutes, secondes (16/11/2026, prompt réel « convertie de degres decimal W 00° 05' 52'' »,
@@ -602,6 +606,22 @@ struct Calculator::Eval {
         return s[pos - 1].isSpace() && !s[pos + 1].isSpace();
     }
     QStringList argTexts;                         // texte des arguments de l'appel en cours (noms des axes)
+    QStringList argNames;                         // nom des arguments nommés (« h = 2 ») de l'appel en cours, vide sinon
+
+    // Argument nommé en `from` : « nom = » (pas « == »). Renvoie le nom et place `after` juste après « = ».
+    QString namedArgAt(int from, int& after) const
+    {
+        int k = from;
+        while (k < s.size() && s[k].isSpace()) ++k;
+        if (k >= s.size() || !isIdentStart(s[k])) return QString();
+        const int start = k;
+        while (k < s.size() && isIdentChar(s[k])) ++k;
+        const QString name = s.mid(start, k - start);
+        while (k < s.size() && s[k].isSpace()) ++k;
+        if (k >= s.size() || s[k] != QLatin1Char('=') || (k + 1 < s.size() && s[k + 1] == QLatin1Char('='))) return QString();
+        after = k + 1;
+        return name.toLower();
+    }
 
     Eval(const QString& text, const QHash<QString, Value>& v, Value a, bool ha) : s(text), vars(v), ans(a), hasAns(ha) {}
 
@@ -614,7 +634,7 @@ struct Calculator::Eval {
         if (err.isEmpty()) { err = m; syntax = syn; }
         return std::numeric_limits<double>::quiet_NaN();
     }
-    Value failV(const QString& m, bool syn) { return Value{ fail(m, syn), 0.0 }; }
+    Value failV(const QString& m, bool syn) { Value r; r.v = fail(m, syn); return r; }   // e = 0, pas de matrice
 
     // « ± », « +- » ou « +/- » à la position courante (espaces permis) : longueur du signe, 0 sinon.
     int pmLength()
@@ -775,13 +795,16 @@ struct Calculator::Eval {
                                              "igad", "val", "err", "ddtodms" };
             commaSeparates = !semicolonArgs(pos) && !oneArg.contains(low);
             QVector<Value> args;
-            QStringList texts;
+            QStringList texts, names;
             const bool savedIn = inBracket;
             inBracket = false;
             struct Restore { bool& r; bool v; ~Restore() { r = v; } } restoreIn{ inBracket, savedIn };
             if (!eat(QLatin1Char(')'))) {
                 for (;;) {
-                    const int argStart = pos;
+                    int argStart = pos, after = pos;
+                    const QString argName = namedArgAt(pos, after);   // hist(x; h = 1,5)
+                    if (!argName.isEmpty()) pos = argStart = after;
+                    names << argName;
                     args << expr();
                     texts << s.mid(argStart, pos - argStart).trimmed();
                     if (!err.isEmpty()) { commaSeparates = saved; return args.last(); }
@@ -793,6 +816,12 @@ struct Calculator::Eval {
             }
             commaSeparates = saved;
             argTexts = texts;
+            argNames = names;
+            static const QStringList acceptsNamed{ "hist", "histogramme" };
+            if (!acceptsNamed.contains(low)) {
+                for (const QString& n : names)
+                    if (!n.isEmpty()) return failV(QStringLiteral("%1 n'accepte pas d'argument nommé (« %2 = »)").arg(name, n), true);
+            }
             return callV(low, name, args);
         }
         if (low == QLatin1String("pi")) return Value{ M_PI, 0.0 };
@@ -1147,44 +1176,106 @@ struct Calculator::Eval {
     }
 
     // hist(x [; classes [; min; max]]) : effectifs par classe (liste) et histogramme dans le panneau.
+    // Arguments nommés (01/12/2026) : h = largeur des classes (alias largeur, width, binwidth), n = nombre de classes
+    // (alias classes, k, bins), min, max. hist(x; h = 2), hist(x; n = 8), hist(x; h = 5; min = 0; max = 100).
+    // Avec h, les classes partent de min (ou de la plus petite valeur) : [min ; min + h[, … ; la dernière contient max.
     bool histogram(const QString& shown, const QVector<Value>& a, Value& r)
     {
+        const QString usage = QStringLiteral("%1(liste [; classes [; min; max]]) ou %1(liste; h = largeur [; min = …; max = …])").arg(shown);
         if (a.isEmpty()) { r = failV(QStringLiteral("%1 attend une liste de valeurs").arg(shown), true); return true; }
+        auto nameOf = [&](int i) { return i < argNames.size() ? argNames[i] : QString(); };
+        // Arguments nommés mis à part ; les autres restent positionnels.
+        QVector<Value> pos;
+        QStringList posTexts;
+        bool hasH = false, hasN = false, hasMin = false, hasMax = false;
+        double hNamed = 0, nNamed = 0, minNamed = 0, maxNamed = 0;
+        for (int i = 0; i < a.size(); ++i) {
+            const QString nm = nameOf(i);
+            if (nm.isEmpty()) { pos << a[i]; posTexts << (i < argTexts.size() ? argTexts[i] : QString()); continue; }
+            if (i == 0) { r = failV(QStringLiteral("%1 : le premier argument est la liste des valeurs").arg(shown), true); return true; }
+            if (a[i].isMat()) { r = failV(QStringLiteral("%1 : « %2 » doit être un nombre").arg(shown, nm), true); return true; }
+            bool* seen = nullptr; double* val = nullptr;
+            if (nm == "h" || nm == "largeur" || nm == "width" || nm == "binwidth" || nm == "pas") { seen = &hasH; val = &hNamed; }
+            else if (nm == "n" || nm == "classes" || nm == "k" || nm == "bins" || nm == "nclasses") { seen = &hasN; val = &nNamed; }
+            else if (nm == "min" || nm == "debut" || nm == "début" || nm == "from") { seen = &hasMin; val = &minNamed; }
+            else if (nm == "max" || nm == "fin" || nm == "to") { seen = &hasMax; val = &maxNamed; }
+            else { r = failV(QStringLiteral("%1 : argument « %2 » inconnu (h, n, min, max)").arg(shown, nm), true); return true; }
+            if (*seen) { r = failV(QStringLiteral("%1 : « %2 » donné deux fois").arg(shown, nm), true); return true; }
+            *seen = true; *val = a[i].v;
+        }
+        if (pos.isEmpty()) { r = failV(QStringLiteral("%1 attend une liste de valeurs").arg(shown), true); return true; }
         QVector<double> x;
         QVector<Value> prm;
-        if (a[0].isMat()) { x = a[0].m; prm = a.mid(1); }
-        else for (const Value& v : a) x << v.v;          // hist(1; 2; 3…) : toutes les valeurs sont des données
+        if (pos[0].isMat()) { x = pos[0].m; prm = pos.mid(1); }
+        else for (const Value& v : pos) x << v.v;        // hist(1; 2; 3…) : toutes les valeurs sont des données
         if (prm.size() > 3 || std::any_of(prm.begin(), prm.end(), [](const Value& v) { return v.isMat(); })) {
-            r = failV(QStringLiteral("%1(liste [; classes [; min; max]])").arg(shown), true);
+            r = failV(usage, true);
             return true;
         }
+        // Positionnels : classes, min, max. Un même paramètre ne peut pas être donné des deux façons.
+        if ((prm.size() > 0 && (hasN || hasH)) || (prm.size() > 1 && hasMin) || (prm.size() > 2 && hasMax)) {
+            r = failV(QStringLiteral("%1 : paramètre donné deux fois (par position et par nom) ; %2").arg(shown, usage), true);
+            return true;
+        }
+        if (hasH && hasN) {
+            r = failV(QStringLiteral("%1 : donne soit la largeur h, soit le nombre de classes n, pas les deux").arg(shown), true);
+            return true;
+        }
+        if (hasH && !(hNamed > 0 && std::isfinite(hNamed))) {
+            r = failV(QStringLiteral("%1 : la largeur h doit être positive (h = %2)").arg(shown, format(hNamed)), false);
+            return true;
+        }
+        if (prm.size() > 1) { hasMin = true; minNamed = prm[1].v; }
+        if (prm.size() > 2) { hasMax = true; maxNamed = prm[2].v; }
+        if (prm.size() > 0) { hasN = true; nNamed = prm[0].v; }
         x.erase(std::remove_if(x.begin(), x.end(), [](double v) { return !std::isfinite(v); }), x.end());
         if (x.isEmpty()) { r = failV(QStringLiteral("%1 : aucune valeur").arg(shown), false); return true; }
         std::sort(x.begin(), x.end());
         const int n = int(x.size());
-        double lo = prm.size() > 1 ? prm[1].v : x.first(), hi = prm.size() > 2 ? prm[2].v : x.last();
-        if (!(hi > lo)) { lo -= 0.5; hi += 0.5; }
-        int k = prm.isEmpty() ? 0 : int(std::lround(prm[0].v));
-        QString rule = QStringLiteral("nombre de classes donné");
-        if (k <= 0 && x.first() == x.last()) { k = 1; rule = QStringLiteral("valeurs toutes égales"); }
-        if (k <= 0) {                                    // Freedman–Diaconis, sinon Sturges
-            const double iqr = quantile7(x, 0.75) - quantile7(x, 0.25);
-            const double h = 2.0 * iqr / std::cbrt(double(n));
-            if (h > 0) { k = int(std::ceil((hi - lo) / h)); rule = QStringLiteral("règle de Freedman–Diaconis"); }
-            else { k = int(std::ceil(std::log2(double(n)))) + 1; rule = QStringLiteral("règle de Sturges"); }
+        double lo = hasMin ? minNamed : x.first(), hi = hasMax ? maxNamed : x.last();
+        if (hasMin && hasMax && !(hi > lo)) {
+            r = failV(QStringLiteral("%1 : max (%2) doit être plus grand que min (%3)").arg(shown, format(hi), format(lo)), false);
+            return true;
         }
-        k = std::clamp(k, 1, 200);
-        const double w = (hi - lo) / k;
+        int k = 0;
+        double w = 0;
+        QString rule;
+        if (hasH) {                                      // largeur donnée : classes [lo + i h ; lo + (i + 1) h[
+            w = hNamed;
+            const double span = std::max(0.0, hi - lo);
+            const double q = span / w;
+            k = std::max(1, int(std::ceil(q - 1e-9 * std::max(1.0, q))));
+            if (k > 1000) {
+                r = failV(QStringLiteral("%1 : h = %2 donne %3 classes (1000 au plus) ; prends une largeur plus grande").arg(shown, format(w)).arg(k), false);
+                return true;
+            }
+            rule = QStringLiteral("largeur donnée");
+        } else {
+            if (!(hi > lo)) { lo -= 0.5; hi += 0.5; }
+            k = hasN ? int(std::lround(nNamed)) : 0;
+            rule = QStringLiteral("nombre de classes donné");
+            if (k <= 0 && x.first() == x.last()) { k = 1; rule = QStringLiteral("valeurs toutes égales"); }
+            if (k <= 0) {                                // Freedman–Diaconis, sinon Sturges
+                const double iqr = quantile7(x, 0.75) - quantile7(x, 0.25);
+                const double hf = 2.0 * iqr / std::cbrt(double(n));
+                if (hf > 0) { k = int(std::ceil((hi - lo) / hf)); rule = QStringLiteral("règle de Freedman–Diaconis"); }
+                else { k = int(std::ceil(std::log2(double(n)))) + 1; rule = QStringLiteral("règle de Sturges"); }
+            }
+            k = std::clamp(k, 1, 200);
+            w = (hi - lo) / k;
+        }
+        const double top = lo + k * w;                   // borne haute de la dernière classe (= hi sauf avec h)
         QVector<double> counts(k, 0.0), centers(k);
         int outside = 0;
         for (double v : x) {
-            if (v < lo || v > hi) { ++outside; continue; }
-            int b = int(std::floor((v - lo) / w));
+            if (v < lo || v > hi || v > top + 1e-9 * w) { ++outside; continue; }
+            int b = int(std::floor((v - lo) / w + 1e-9));   // arrondi : (0,3 − 0,1) / 0,1 = 1,999… → 3ᵉ classe
             if (b >= k) b = k - 1;                       // la borne haute est dans la dernière classe
+            if (b < 0) b = 0;
             counts[b] += 1;
         }
         for (int i = 0; i < k; ++i) centers[i] = lo + (i + 0.5) * w;
-        const QString lab = argLabel(argTexts, 0, QStringLiteral("valeurs"));
+        const QString lab = argLabel(posTexts, 0, QStringLiteral("valeurs"));
         plot = QJsonObject{ { "title", QStringLiteral("Histogramme (%1)").arg(lab) }, { "xlabel", lab }, { "ylabel", QStringLiteral("Effectif") },
                             { "yaxis", true },
                             { "series", QJsonArray{ QJsonObject{ { "name", QString() }, { "x", jsonArray(centers) }, { "y", jsonArray(counts) },
@@ -1193,7 +1284,7 @@ struct Calculator::Eval {
         for (double c : counts) cs << QString::number(int(c));
         details = QStringLiteral("%1 valeurs ; %2 classes de largeur %3, de %4 à %5 (%6) ; effectifs : %7%8 ; histogramme dans le panneau "
                                  "de graphiques")
-                      .arg(n).arg(k).arg(format(w), format(lo), format(hi), rule, cs.join(QStringLiteral(", ")),
+                      .arg(n).arg(k).arg(format(w), format(lo), format(top), rule, cs.join(QStringLiteral(", ")),
                            outside ? QStringLiteral(" ; %1 valeur(s) hors de [min ; max]").arg(outside) : QString());
         r = makeMat(1, k, counts);
         return true;
@@ -1538,10 +1629,14 @@ struct Calculator::Eval {
         }
         // ---- archéomagnétisme
         if (f == "igad") { if (!need(1) || !latOk(a[0], "latitude")) return 0; return gadInclination(a[0]); }
+        // Site de référence omis : Paris (48.856614° N, 2.3522219° E), dit dans le détail du calcul.
+        const QString parisNote = QStringLiteral(" ; référence : Paris, %1° N, %2° E, par défaut").arg(format(kParisLat), format(kParisLon));
         if (f == "reducgad") {                                      // I_ref = I + I_GAD(ref) − I_GAD(site)
-            if (!need(3) || !latOk(a[1], "latitude du site") || !latOk(a[2], "latitude de référence")) return 0;
-            const double r = a[0] + gadInclination(a[2]) - gadInclination(a[1]);
-            details = QStringLiteral("I réduite = %1 (I GAD : %2 au site, %3 à la référence)").arg(deg(r), deg(gadInclination(a[1])), deg(gadInclination(a[2])));
+            if (!range(2, 3) || !latOk(a[1], "latitude du site") || (a.size() == 3 && !latOk(a[2], "latitude de référence"))) return 0;
+            const double latRef = a.size() == 3 ? a[2] : kParisLat;
+            const double r = a[0] + gadInclination(latRef) - gadInclination(a[1]);
+            details = QStringLiteral("I réduite = %1 (I GAD : %2 au site, %3 à la référence%4)")
+                          .arg(deg(r), deg(gadInclination(a[1])), deg(gadInclination(latRef)), a.size() == 3 ? QString() : parisNote);
             parts = { { "i", r } };
             return r;
         }
@@ -1568,12 +1663,18 @@ struct Calculator::Eval {
             return I;
         }
         if (f == "reducvgp") {                                      // site -> VGP -> site de référence
-            if (!need(6) || !latOk(a[0], "latitude du site") || !latOk(a[4], "latitude de référence")) return 0;
+            if (a.size() != 4 && a.size() != 6) {
+                fail(QStringLiteral("%1 attend 4 arguments (latSite ; lonSite ; D ; I, référence Paris) ou 6 (… ; latRef ; lonRef)").arg(shown), true);
+                return 0;
+            }
+            if (!latOk(a[0], "latitude du site") || (a.size() == 6 && !latOk(a[4], "latitude de référence"))) return 0;
+            const double latRef = a.size() == 6 ? a[4] : kParisLat, lonRef = a.size() == 6 ? a[5] : kParisLon;
             double lat = 0, lon = 0, p = 0, D = 0, I = 0;
             directionToPole(a[0], a[1], a[2], a[3], lat, lon, p);
-            poleToDirection(lat, lon, a[4], a[5], D, I);
+            poleToDirection(lat, lon, latRef, lonRef, D, I);
             parts = { { "i", I }, { "d", D } };
-            details = QStringLiteral("D réduite = %1, I réduite = %2 (VGP : %3, %4)").arg(deg(D), deg(I), deg(lat), deg(lon));
+            details = QStringLiteral("D réduite = %1, I réduite = %2 (VGP : %3, %4%5)")
+                          .arg(deg(D), deg(I), deg(lat), deg(lon), a.size() == 6 ? QString() : parisNote);
             return I;
         }
         if (f == "vadm" || f == "vdm") {                             // (F; λ) ou (F; σF; λ) ; VDM : λ magnétique d'après I
@@ -1597,9 +1698,11 @@ struct Calculator::Eval {
             return a[0] / dipoleMoment(1.0, a[1]);                  // F (µT) donnant ce VADM à cette latitude
         }
         if (f == "reducvadm") {                                     // F_ref = F √(1+3 sin² λref) / √(1+3 sin² λ)
-            if (!need(3) || !latOk(a[1], "latitude du site") || !latOk(a[2], "latitude de référence")) return 0;
-            const double r = a[0] * dipoleMoment(1.0, a[1]) / dipoleMoment(1.0, a[2]);
-            details = QStringLiteral("F réduite = %1 µT (même VADM : %2 × 10²² A·m²)").arg(format(r), format(dipoleMoment(a[0], a[1])));
+            if (!range(2, 3) || !latOk(a[1], "latitude du site") || (a.size() == 3 && !latOk(a[2], "latitude de référence"))) return 0;
+            const double latRef = a.size() == 3 ? a[2] : kParisLat;
+            const double r = a[0] * dipoleMoment(1.0, a[1]) / dipoleMoment(1.0, latRef);
+            details = QStringLiteral("F réduite = %1 µT (même VADM : %2 × 10²² A·m²%3)")
+                          .arg(format(r), format(dipoleMoment(a[0], a[1])), a.size() == 3 ? QString() : parisNote);
             parts = { { "f", r } };
             return r;
         }

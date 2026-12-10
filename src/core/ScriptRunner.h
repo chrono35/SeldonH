@@ -45,6 +45,10 @@ SPDX-License-Identifier: GPL-3.0-or-later
 //   seldon.fisher(inc[], dec[])                moyenne de Fisher (n, inc, dec, R, k, a95 en degrés) ;
 //   seldon.stats(valeurs[])                    n, somme, moyenne, écart-type (n − 1), médiane, min, max ;
 //   seldon.seed(n), seldon.random(), seldon.normal(m, s) : tirages reproductibles (Math.random est remplacé, graine 1).
+//   seldon.hist(valeurs[, {n, h, min, max, titre, x}]), seldon.courbe(x[], y[][, ey[]][, options]),
+//   seldon.nuage(x[], y[][, options]), seldon.boxplot([liste, …][, options]) (02/12/2026) : graphiques de la
+//                calculatrice, tracés dans le panneau de graphiques (prompt réel du 01/12/2026 : « fait l'histogramme » des
+//                Fa d'un tableau collé ; sans ces fonctions, le modèle inventait un bloc calcul « plot » refusé).
 // Délai maximal (5 s par défaut) : le programme est interrompu. QtCore + QtQml seulement : testable.
 #pragma once
 
@@ -75,6 +79,7 @@ struct Output {
     QString              error;        // erreur de syntaxe ou d'exécution (avec la ligne), délai dépassé…
     QString              text;         // print()
     QVector<Grid>        tables;       // show() : tableaux résultats, dans l'ordre
+    QVector<QJsonObject> plots;        // seldon.hist, courbe, nuage, boxplot (et seldon.calc("hist(…)")) : panneau de graphiques
     bool                 truncated = false;   // texte ou tableau tronqué (limites de taille)
     int                  ms = 0;       // durée d'exécution
 };

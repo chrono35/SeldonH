@@ -68,25 +68,24 @@ InverseResult inverseCalibration(const QJsonObject& rq)
     if (type == "archeomagnetisme" || type == "archeomag") type = "am";
     const RefCurve* c = nullptr;
     if (type == "c14") {
-        R.curve = rq.value("curve").toString("intcal20").trimmed().toLower();
+        R.curve = CurveStore::canonical("c14", rq.value("curve").toString("intcal20"));
         c = CurveStore::get("c14", R.curve, CurveFormat::Radiocarbon, false);
         R.quantity = QStringLiteral("Âge 14C");
         R.unit = QStringLiteral("BP");
         R.curveRef = QStringLiteral("|c14|") + R.curve;
     } else if (type == "f14c") {
-        R.curve = rq.value("curve").toString("bomb21nhz1").trimmed().toLower();
+        R.curve = CurveStore::canonical("f14c", rq.value("curve").toString("bomb21nhz1"));
         c = F14cMethod::resolveCurve(R.curve);
         R.quantity = QStringLiteral("F14C");
         R.curveRef = (CurveStore::get("f14c", R.curve, CurveFormat::Radiocarbon, true) ? QStringLiteral("|f14c|") : QStringLiteral("|c14|")) + R.curve;
     } else if (type == "am") {
         QString comp = rq.value("component").toString(rq.value("process").toString()).trimmed().toUpper();
-        if (comp.isEmpty() && rq.contains("curve")) comp = rq.value("curve").toString().right(1).toUpper();   // « …_i »
+        if (comp.isEmpty() && rq.contains("curve")) comp = CurveStore::canonical("am", rq.value("curve").toString()).right(1).toUpper();   // « …_i »
         if (comp != "I" && comp != "D" && comp != "F")
             return fail(QStringLiteral("composante archéomagnétique à préciser : « component » I, D ou F"));
         const char* key = comp == "I" ? "curve_i" : comp == "D" ? "curve_d" : "curve_f";
-        const QString def = comp == "I" ? "gal2002sph2014_i" : comp == "D" ? "gal2002sph2014_d" : "gwh2013uni_f";
-        R.curve = rq.value(key).toString(rq.value("curve").toString(def)).trimmed().toLower();
-        R.curve.remove(QStringLiteral(".ref"));
+        const QString def = comp == "I" ? "gal2002sph2014_i" : comp == "D" ? "gal2002sph2014_d" : "eurw_2017_f";
+        R.curve = CurveStore::canonical("am", rq.value(key).toString(rq.value("curve").toString(def)), comp.at(0));
         c = CurveStore::get("am", R.curve, CurveFormat::Simple);
         R.quantity = comp == "I" ? QStringLiteral("Inclinaison") : comp == "D" ? QStringLiteral("Déclinaison") : QStringLiteral("Intensité");
         R.unit = comp == "F" ? QStringLiteral("µT") : QStringLiteral("°");

@@ -151,7 +151,7 @@ QVector<ToolDef> build()
                         { "error_f", num(QStringLiteral("Erreur sur l'intensité, en µT, strictement positive (si F).")) },
                         { "curve_i", str(QStringLiteral("Courbe d'inclinaison (défaut gal2002sph2014_i ; bulgaria_i pour la Bulgarie). Disponibles : %1.").arg(names("am"))) },
                         { "curve_d", str(QStringLiteral("Courbe de déclinaison (défaut gal2002sph2014_d ; bulgaria_d).")) },
-                        { "curve_f", str(QStringLiteral("Courbe d'intensité (défaut gwh2013uni_f ; bulgaria_f).")) } },
+                        { "curve_f", str(QStringLiteral("Courbe d'intensité (défaut eurw_2017_f, Paris ; gwh2013uni_f ; bulgaria_f).")) } },
                       { "process" }),
                "am" });
 
@@ -337,7 +337,7 @@ QVector<ToolDef> build()
                         { "t_min", num(QStringLiteral("Début d'une période (année astronomique, ou en texte « 500 av. J.-C. »), avec t_max, à la place de t. Facultatif.")) },
                         { "t_max", num(QStringLiteral("Fin de la période (année astronomique, ou en texte « 500 av. J.-C. »). Facultatif.")) },
                         { "curve", str(QStringLiteral("Courbe de référence (défaut : intcal20 pour c14, bomb21nhz1 pour f14c, "
-                                                      "gal2002sph2014_i / _d ou gwh2013uni_f pour am).")) },
+                                                      "gal2002sph2014_i / _d ou eurw_2017_f pour am).")) },
                         { "component", str(QStringLiteral("Composante archéomagnétique (type am) : I, D ou F."), { "I", "D", "F" }) },
                         { "lab_error", num(QStringLiteral("Erreur de mesure prévue (même unité que la mesure : années BP, F14C, degrés, µT). Facultatif.")) } },
                       { "type" }),
@@ -398,10 +398,12 @@ QVector<ToolDef> build()
                                   "(méthode, numéros, noms, valeur d'une colonne) puis : « extract » affiche le sous-tableau (export CSV), "
                                   "« date » calibre chaque ligne (récapitulatif HPD et médiane), « event » estime un événement (MCMC) avec "
                                   "les lignes choisies, « combine » les combine, « model » prépare un modèle ChronoModel (.chr), un événement "
-                                  "par ligne ou par valeur de la colonne group_by. Les valeurs sont prises dans le tableau : n'écris "
-                                  "jamais toi-même les âges ou les erreurs. Sans critère : toutes les lignes."),
-                   schema({ { "action", str(QStringLiteral("extract (défaut), date, event, combine ou model."),
-                                            { "extract", "date", "event", "combine", "model" }) },
+                                  "par ligne ou par valeur de la colonne group_by, « chronomodel_csv » écrit le fichier d'import CSV de "
+                                  "ChronoModel (Event ; méthode ; nom ; valeurs : pour « transforme en CSV pour ChronoModel », « fichier "
+                                  "insérable dans ChronoModel »). Les valeurs sont prises dans le tableau : n'écris jamais toi-même les "
+                                  "âges, les erreurs ou les lignes. Sans critère : toutes les lignes."),
+                   schema({ { "action", str(QStringLiteral("extract (défaut), date, event, combine, model ou chronomodel_csv."),
+                                            { "extract", "date", "event", "combine", "model", "chronomodel_csv" }) },
                             { "methods", withDesc(strArray, QStringLiteral("Méthodes à garder : c14, f14c, tl, am, gauss, unif. Facultatif.")) },
                             { "rows", withDesc(intArray, QStringLiteral("Numéros de ligne à garder (#1 = première ligne de données). Facultatif.")) },
                             { "exclude_rows", withDesc(intArray, QStringLiteral("Numéros de ligne à écarter. Facultatif.")) },
@@ -413,7 +415,9 @@ QVector<ToolDef> build()
                                                                                     "contains, not_contains, <, >, <=, >=, in (value = liste). "
                                                                                     "Colonnes : en-têtes du tableau (ou méthode, nom, âge, erreur).") },
                                                     { "items", QJsonObject{ { "type", "object" } } } } },
-                            { "group_by", str(QStringLiteral("model : colonne qui regroupe les lignes en événements (ex. « US »). Sans elle : un événement par ligne.")) },
+                            { "group_by", str(QStringLiteral("model, chronomodel_csv : colonne qui regroupe les lignes en événements (ex. « US »). Sans elle : un événement par ligne.")) },
+                            { "event", str(QStringLiteral("chronomodel_csv : nom d'un Event unique pour toutes les lignes (« toutes dans un Event »). Facultatif.")) },
+                            { "separator", str(QStringLiteral("chronomodel_csv : séparateur, « ; » (décimale « , ») ou « , » (décimale « . »), seulement si l'utilisateur le précise ; sinon celui du fichier lu, ou « ; ».")) },
                             { "name", str(QStringLiteral("Nom de l'événement, de la combinaison ou du modèle. Facultatif.")) },
                             { "mcmc", QJsonObject{ { "type", "object" },
                                                    { "description", QStringLiteral("event : réglages MCMC, seulement si l'utilisateur les donne (mêmes clés que calculer_evenement).") } } } },
@@ -427,7 +431,7 @@ QVector<ToolDef> build()
                               "utiliser pour TOUT calcul numérique, même simple (racine carrée, moyenne, différence de deux années) : "
                               "ne calcule jamais de tête. Nombres recopiés de l'utilisateur."),
                schema({ { "expr", str(QStringLiteral("Formule, ex. « sqrt(36) », « (2450 - 2310) / 2 », « 2^10 », « ln(2) », "
-                                                     "« ADtoBP(-499) », « moyenne(12; 15; 18) », « W 00° 05' 52'' » ou « dms(48; 6; 51) » (en degrés décimaux), « DDtoDMS(-0.0978) », « rad(45) » (degrés → radians), « deg(1.2) » (radians → degrés), « ReducGAD(I; latSite; latRef) » (inclinaison réduite au site de référence, latitudes en degrés décimaux recopiées de l'utilisateur), « ReducVGP(latSite; lonSite; D; I; latRef; lonRef) », « ReducVADM(F; latSite; latRef) ». Fonctions : sqrt racine exp ln log "
+                                                     "« ADtoBP(-499) », « moyenne(12; 15; 18) », « W 00° 05' 52'' » ou « dms(48; 6; 51) » (en degrés décimaux), « DDtoDMS(-0.0978) », « rad(45) » (degrés → radians), « deg(1.2) » (radians → degrés), « ReducGAD(I; latSite; latRef) » (inclinaison réduite au site de référence, latitudes en degrés décimaux recopiées de l'utilisateur ou des « Coordonnées trouvées par SeldonH »), « ReducVGP(latSite; lonSite; D; I; latRef; lonRef) », « ReducVADM(F; latSite; latRef) » ; référence non donnée par l'utilisateur : omets latRef (et lonRef), SeldonH réduit à Paris (48.856614° N, 2.3522219° E). Fonctions : sqrt racine exp ln log "
                                                      "log10 abs round floor ceil min max sin cos tan asin acos atan rad deg IGAD ReducGAD VGP VGPtoDI ReducVGP VADM VDM VADMtoF ReducVADM, ^ pour la "
                                                      "puissance ; arguments séparés par « ; ».")) } },
                       { "expr" }),
@@ -442,7 +446,9 @@ QVector<ToolDef> build()
                               "d'objets) ou show(liste de listes, en-têtes) pour un tableau (export CSV proposé). Fonctions de SeldonH : "
                               "seldon.calc(\"formule de la calculatrice\"), seldon.fisher(inclinaisons, déclinaisons) → {n, inc, "
                               "dec, R, k, a95}, seldon.stats(valeurs) → {n, sum, mean, sd, median, min, max}, seldon.seed(n), "
-                              "seldon.random(), seldon.normal(m, s). Ni fichiers ni réseau. Lis les valeurs dans « table » : ne "
+                              "seldon.random(), seldon.normal(m, s). Graphiques dans le panneau de graphiques : seldon.hist(valeurs, {n | h, min, max, "
+                              "titre, x}), seldon.courbe(x, y [, ey]), seldon.nuage(x, y), seldon.boxplot([a, b], {noms}) ; ex. "
+                              "histogramme d'une colonne : seldon.hist(table.rows.map(r => r[\"Fa (µT)\"]), {x: \"Fa (µT)\"}). Ni fichiers ni réseau. Lis les valeurs dans « table » : ne "
                               "recopie jamais les données dans le programme. Si la demande se comprend de plusieurs façons, "
                               "n'appelle pas l'outil : demande d'abord à l'utilisateur ce qu'il veut obtenir."),
                schema({ { "code", str(QStringLiteral("Programme JavaScript complet, ex. « show(table.rows.filter(r => r.MAD < 5)"
@@ -593,7 +599,7 @@ QString curvesText(const QString& which)
     struct Row { const char* id; const char* title; const char* def; };
     const Row rows[] = { { "c14", "Calibration radiocarbone (calibrer_radiocarbone)", "intcal20" },
                          { "f14c", "F14C post-bombe (calibrer_f14c ; accepte aussi les courbes 14C)", "bomb21nhz1" },
-                         { "am", "Archéomagnétisme (dater_archeomagnetisme)", "gal2002sph2014_i / _d, gwh2013uni_f" },
+                         { "am", "Archéomagnétisme (dater_archeomagnetisme)", "gal2002sph2014_i / _d, eurw_2017_f" },
                          { "gauss", "Plugin Gauss : courbes de référence (densite_gauss avec curve)", "aucune" },
                          { "density", "Plugin Density : densités tabulées (densite_tabulee)", "aucune" } };
     QString t;

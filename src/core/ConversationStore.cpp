@@ -151,9 +151,11 @@ QJsonObject ConversationStore::toJson(const Conversation& c)
         }
         display.append(o);
     }
-    return QJsonObject{ { "version", kFormatVersion }, { "id", c.id }, { "title", c.title },
-                        { "created", isoDate(c.created) }, { "updated", isoDate(c.updated) },
-                        { "backend", c.backend }, { "turns", turns }, { "display", display } };
+    QJsonObject o{ { "version", kFormatVersion }, { "id", c.id }, { "title", c.title },
+                   { "created", isoDate(c.created) }, { "updated", isoDate(c.updated) },
+                   { "backend", c.backend }, { "turns", turns }, { "display", display } };
+    if (c.customTitle) o["customTitle"] = true;     // absent des anciens fichiers : titre automatique
+    return o;
 }
 
 bool ConversationStore::fromJson(const QJsonObject& o, Conversation& out, QString* err)
@@ -164,6 +166,7 @@ bool ConversationStore::fromJson(const QJsonObject& o, Conversation& out, QStrin
     c.id = o.value("id").toString();
     if (!validId(c.id)) return fail(QStringLiteral("identifiant invalide"));
     c.title = o.value("title").toString();
+    c.customTitle = o.value("customTitle").toBool() && !c.title.trimmed().isEmpty();
     c.created = fromIso(o.value("created").toString());
     c.updated = fromIso(o.value("updated").toString());
     c.backend = o.value("backend").toString();

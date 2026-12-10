@@ -100,7 +100,7 @@ MethodResult F14cMethod::compute(const QJsonObject& p) const
 {
     const double F = p.value("f14c").toDouble();
     const double e = p.value("error").toDouble();
-    const QString name = p.value("curve").toString("bomb21nhz1").toLower();
+    const QString name = CurveStore::canonical(id(), p.value("curve").toString("bomb21nhz1"));
     if (!(e > 0.0)) return MethodResult::failure("l'erreur doit être strictement positive");
     if (!(F > 0.0)) return MethodResult::failure("le F14C doit être strictement positif");
 
@@ -126,7 +126,7 @@ MethodResult F14cMethod::compute(const QJsonObject& p) const
 
 QStringList F14cMethod::referenceCurves(const QJsonObject& p) const
 {
-    const QString name = p.value("curve").toString("bomb21nhz1").toLower();
+    const QString name = CurveStore::canonical(id(), p.value("curve").toString("bomb21nhz1"));
     // Courbe de la bombe, ou courbe 14C (avant 1950) : même règle que resolveCurve().
     return { (CurveStore::sourceOf("f14c", name).isEmpty() ? QStringLiteral("|c14|") : QStringLiteral("|f14c|")) + name };
 }

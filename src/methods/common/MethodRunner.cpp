@@ -105,7 +105,7 @@ QJsonObject plotSeries(const QString& name, const Density& d, DateFormat fmt)
 }
 
 // Courbes de référence d'un calcul (Method::referenceCurves, « rôle|méthode|nom ») en clair, avec leur origine :
-// « IntCal20 (intégrée) », « I : GAL2002sph2014_I (ChronoModel) ; F : GwH2013uni_F (ChronoModel) ».
+// « IntCal20 (intégrée) », « I : GAL2002sph2014_I (ChronoModel) ; F : EurW_2017_F (ChronoModel) ».
 QStringList curveLabels(const QStringList& refs)
 {
     QStringList out;
@@ -3720,9 +3720,11 @@ RunOutcome MethodRunner::run(const QVector<QJsonObject>& requests, DateFormat fm
         static const QHash<QString, QString> actions = {
             { "", "extract" }, { "extract", "extract" }, { "extraire", "extract" }, { "liste", "extract" }, { "list", "extract" },
             { "date", "date" }, { "dater", "date" }, { "calibrate", "date" }, { "calibrer", "date" }, { "event", "event" },
-            { "evenement", "event" }, { "combine", "combine" }, { "combiner", "combine" }, { "model", "model" }, { "modele", "model" } };
+            { "evenement", "event" }, { "combine", "combine" }, { "combiner", "combine" }, { "model", "model" }, { "modele", "model" },
+            { "chronomodel_csv", "chronomodel_csv" }, { "csv_chronomodel", "chronomodel_csv" }, { "csv", "chronomodel_csv" },
+            { "export_csv", "chronomodel_csv" }, { "import_csv", "chronomodel_csv" }, { "chronomodel", "chronomodel_csv" } };
         if (!actions.contains(action)) {
-            tablePrompt += QStringLiteral("Action « %1 » inconnue : extract, date, event, combine ou model.\n").arg(action);
+            tablePrompt += QStringLiteral("Action « %1 » inconnue : extract, date, event, combine, model ou chronomodel_csv.\n").arg(action);
             tableHtml += QStringLiteral("<p><i>Action « %1 » inconnue pour le tableau.</i></p>").arg(action.toHtmlEscaped());
             return;
         }
@@ -3730,14 +3732,15 @@ RunOutcome MethodRunner::run(const QVector<QJsonObject>& requests, DateFormat fm
         QStringList skipped;
         const QVector<QJsonObject> dates = datatable::requestsOf(T, S.rows, &skipped);
         static const QHash<QString, QString> verb = { { "extract", "extraction" }, { "date", "datation ligne par ligne" },
-                                                      { "event", "événement" }, { "combine", "combinaison" }, { "model", "modèle ChronoModel" } };
+                                                      { "event", "événement" }, { "combine", "combinaison" }, { "model", "modèle ChronoModel" },
+                                                      { "chronomodel_csv", "fichier d'import CSV de ChronoModel" } };
         ops << QStringLiteral("Tableau « %1 » : %2").arg(T.title(), verb.value(action));
         tableHtml += QStringLiteral("<p><b>📋 Tableau « %1 »</b> — %2 : %3 → <b>%4 ligne(s)</b>%5.</p>")
                          .arg(T.title().toHtmlEscaped(), verb.value(action), S.criteria.toHtmlEscaped()).arg(S.rows.size())
                          .arg(action == QLatin1String("extract") ? QString() : QStringLiteral(", %1 datable(s)").arg(dates.size()));
         tablePrompt += QStringLiteral("Tableau « %1 », %2 : sélection « %3 » → %4 ligne(s), %5 datable(s).\n")
                            .arg(T.title(), verb.value(action), S.criteria).arg(S.rows.size()).arg(dates.size());
-        if (!skipped.isEmpty() && action != QLatin1String("extract")) {
+        if (!skipped.isEmpty() && action != QLatin1String("extract") && action != QLatin1String("chronomodel_csv")) {
             tableHtml += QStringLiteral("<p><i>Lignes non datables écartées : %1.</i></p>").arg(skipped.join(QStringLiteral(" ; ")).toHtmlEscaped());
             tablePrompt += QStringLiteral("Lignes non datables écartées : %1.\n").arg(skipped.join(QStringLiteral(" ; ")));
         }
@@ -3757,6 +3760,50 @@ RunOutcome MethodRunner::run(const QVector<QJsonObject>& requests, DateFormat fm
             if (list.size() > 1500) list = list.left(1500) + QStringLiteral(" …");
             tablePrompt += QStringLiteral("Lignes extraites, DÉJÀ AFFICHÉES en tableau par SeldonH (avec un lien d'export CSV) : %1. Ne recopie "
                                           "pas le tableau.\n").arg(list);
+            return;
+        }
+        if (action == QLatin1String("chronomodel_csv")) {
+            // Fichier d'import CSV de ChronoModel écrit par SeldonH avec les valeurs lues (Event ; méthode ; nom ; valeurs) :
+            // le modèle de langage ne recopie jamais les lignes (réponse tronquée, valeurs changées : cas du 08/12/2026).
+            const datatable::ChronoCsv C = datatable::toChronoModelCsv(T, S.rows, r.value("event").toString(), r.value("group_by").toString(),
+                                                                       r.value("separator").toString());
+            if (C.lines == 0) {
+                tableHtml += QStringLiteral("<p><i>Aucune ligne exportable au format CSV de ChronoModel%1.</i></p>")
+                                 .arg(C.skipped.isEmpty() ? QString() : QStringLiteral(" : ") + C.skipped.mid(0, 6).join(QStringLiteral(" ; ")).toHtmlEscaped());
+                tablePrompt += QStringLiteral("Export impossible : aucune ligne exportable au format CSV de ChronoModel%1.\n")
+                                   .arg(C.skipped.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(C.skipped.mid(0, 6).join(QStringLiteral(" ; "))));
+                return;
+            }
+            const QString sepName = C.separator == QLatin1Char('\t') ? QStringLiteral("tabulation") : QStringLiteral("« %1 »").arg(C.separator);
+            QStringList preview = C.text.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+            const int shown = std::min<int>(int(preview.size()), 6);
+            QString pre = QStringList(preview.mid(0, shown)).join(QLatin1Char('\n'));
+            if (preview.size() > shown) pre += QStringLiteral("\n… (%1 lignes de plus)").arg(preview.size() - shown);
+            tableHtml += QStringLiteral("<p>📄 <b>Fichier d'import CSV de ChronoModel</b> : %1 ligne(s) de datation, %2 Event(s), séparateur %3, "
+                                        "décimale « %4 ». Une ligne = Event ; méthode ; nom ; valeurs du plugin (Gauss : moyenne ; erreur ; "
+                                        "none, equation ; a ; b ; c, ou nom de courbe).</p><pre>%5</pre>")
+                             .arg(C.lines).arg(C.events).arg(sepName, QString(C.decimal), pre.toHtmlEscaped());
+            if (C.text.size() < 400000) {
+                const QByteArray b64 = C.text.toUtf8().toBase64(QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
+                tableHtml += QStringLiteral("<p><a href=\"seldon://tablecsv?data=%1&amp;name=import_chronomodel.csv&amp;bom=0\">💾 Enregistrer le "
+                                            "fichier CSV pour ChronoModel…</a> (ChronoModel : Modèle › Import CSV ; séparateur et décimale "
+                                            "à régler pareil dans ses préférences)</p>").arg(QString::fromLatin1(b64));
+            } else {
+                tableHtml += QStringLiteral("<p><i>Fichier trop grand pour le lien d'enregistrement : réduisez la sélection.</i></p>");
+            }
+            for (const QString& n : C.notes) tableHtml += QStringLiteral("<p><i>ℹ %1.</i></p>").arg(n.toHtmlEscaped());
+            if (!C.skipped.isEmpty())
+                tableHtml += QStringLiteral("<p><i>⚠ %1 ligne(s) non exportée(s) : %2%3.</i></p>").arg(C.skipped.size())
+                                 .arg(C.skipped.mid(0, 8).join(QStringLiteral(" ; ")).toHtmlEscaped(), C.skipped.size() > 8 ? QStringLiteral(" …") : QString());
+            tablePrompt += QStringLiteral("Fichier d'import CSV de ChronoModel écrit par SeldonH avec les valeurs du tableau, DÉJÀ AFFICHÉ (aperçu) "
+                                          "et PROPOSÉ à l'enregistrement : %1 ligne(s), %2 Event(s), séparateur %3, décimale « %4 ». Format : "
+                                          "Event ; méthode ; nom ; valeurs du plugin. Ne recopie pas les lignes. Rappelle seulement que le "
+                                          "séparateur et la décimale doivent être ceux des préférences de ChronoModel, et que les lignes de "
+                                          "même Event forment un seul Event.\n")
+                               .arg(C.lines).arg(C.events).arg(sepName, QString(C.decimal));
+            if (!C.notes.isEmpty()) tablePrompt += QStringLiteral("Remarques : %1.\n").arg(C.notes.join(QStringLiteral(" ; ")));
+            if (!C.skipped.isEmpty())
+                tablePrompt += QStringLiteral("Lignes non exportées : %1.\n").arg(C.skipped.mid(0, 10).join(QStringLiteral(" ; ")));
             return;
         }
         if (dates.isEmpty()) {
@@ -3829,6 +3876,19 @@ RunOutcome MethodRunner::run(const QVector<QJsonObject>& requests, DateFormat fm
     out.count = todo.size();
     html += tableHtml;
     prompt += tablePrompt;
+    // Opérations sur le tableau seules (extraction, modèle, fichier CSV, ou échec) : pas de densité ni de consigne sur les
+    // intervalles. En cas d'échec, le modèle de langage ne doit pas écrire les valeurs lui-même (cas du 08/12/2026 : sans
+    // tableau chargé, il recopiait le fichier joint, tronqué et modifié).
+    const bool tableOnly = todo.isEmpty() && !tablePrompt.isEmpty();
+    if (tableOnly)
+        prompt = QStringLiteral("[Opération de SeldonH sur le tableau de datations — ce qui suit est DÉJÀ AFFICHÉ à l'utilisateur. Ne recopie "
+                                "jamais les lignes ni les valeurs du tableau ou d'un fichier joint (ni liste, ni tableau, ni CSV, ni bloc "
+                                "chronomodel), même pour corriger : SeldonH les a.]\n")
+                 + tablePrompt
+                 + QStringLiteral("\nConsigne : réponds en quelques phrases d'après ces indications seulement%1.\n")
+                       .arg(tablePrompt.contains(QStringLiteral("impossible")) ? QStringLiteral(" : explique ce qui manque et ce que "
+                                                                                                 "l'utilisateur peut faire, sans écrire de valeurs")
+                                                                                : QString());
     const int recapHtmlPos = html.size(), recapPromptPos = prompt.size();
     const bool tableCompact = tableDates > 12;       // beaucoup de lignes : récapitulatif seul, sans fiche par datation
     struct RecapRow { int row; QString name, measure, hpd, median, note; };
@@ -4124,7 +4184,7 @@ RunOutcome MethodRunner::run(const QVector<QJsonObject>& requests, DateFormat fm
                                  "est indiquée. N'invente aucune autre valeur.\n")
                       .arg(fmt == DateFormat::BcAd ? QStringLiteral("Les années sont des années astronomiques signées.")
                                                    : QStringLiteral("Les dates sont exprimées en %1.").arg(dateformat::title(fmt)));
-    } else
+    } else if (!tableOnly)
     prompt += QStringLiteral("\nConsigne : présente ces résultats (intervalles, éventuelle multimodalité, précision) "
                              "pour un archéologue et rappelle les hypothèses de la méthode. Le graphique est DÉJÀ tracé par l'application "
                              "dans le panneau de droite (%4, région HPD à %2 % remplie, sans échelle verticale) : n'écris aucun "
@@ -4499,7 +4559,14 @@ QVector<QJsonObject> MethodRunner::followUpRequests(const QString& question, con
     const double level = requestedLevel(question);
     double a = 0, b = 0;
     const bool period = periodFromQuestion(question, a, b);
-    if ((level <= 0 && !period) || previous.isEmpty() || !requestsFromQuestion(question).isEmpty() || isModelRequest(question)) return {};
+    // « Refait les graphes en Age BP », « redonne les résultats en ka » (prompt réel du 03/12/2026) : seulement une autre
+    // échelle de temps. Les calculs ne changent pas ; la datation précédente est refaite pour retracer graphiques et fiches
+    // dans ce format (le modèle répondait qu'il ne pouvait pas modifier les graphiques).
+    static const QRegularExpression redo(QStringLiteral(
+        R"(\b(?:refai\w*|refais|refaire|recalcul\w*|retrac\w*|redessin\w*|redonn\w*|remet\w*|repren\w*|convert\w*|exprim\w*|affich\w*|met\w*|mettre|passe\w*|donne\w*|trace\w*|dessin\w*|graph\w*|courbes?|)"
+        R"(figures?|echelle|redo|redraw|replot|show|display|plot\w*|express|scale)\b)"));
+    const bool scale = dateformat::named(question) && redo.match(text::fold(question)).hasMatch();
+    if ((level <= 0 && !period && !scale) || previous.isEmpty() || !requestsFromQuestion(question).isEmpty() || isModelRequest(question)) return {};
     const DateFormat fmt = dateformat::detect(question, format);
     QVector<QJsonObject> out;
     for (QJsonObject o : previous) {

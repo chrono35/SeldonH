@@ -5,6 +5,7 @@
         <file alias="curves/Bulgaria_I.ref">curves/Bulgaria_I.ref</file>
         <file alias="curves/GAL2002sph2014_D.ref">curves/GAL2002sph2014_D.ref</file>
         <file alias="curves/GAL2002sph2014_I.ref">curves/GAL2002sph2014_I.ref</file>
+        <file alias="curves/EurW_2017_F.ref">curves/EurW_2017_F.ref</file>
         <file alias="curves/GwH2013uni_F.ref">curves/GwH2013uni_F.ref</file>
     </qresource>
 </RCC>

@@ -358,7 +358,7 @@ QJsonArray eventDates(const QJsonObject& e, bool* flat = nullptr)
     QJsonObject d;
     for (const char* k : { "age", "error", "min", "max", "ref_year", "curve", "ref_curve", "delta_r", "delta_r_error", "f14c",
                            "fraction", "process", "inc", "dec", "alpha95", "field", "error_f", "curve_i", "curve_d", "curve_f",
-                           "integration_steps", "wiggle", "file" })
+                           "integration_steps", "wiggle", "file", "mode", "a", "b", "c" })
         if (e.contains(k)) d[k] = e.value(k);
     d["type"] = t;
     for (const char* k : { "date_name", "name_date", "ref", "reference", "code", "lab_ref", "labo" })
@@ -857,9 +857,32 @@ ChrResult ChrBuilder::build(const QJsonObject& specIn)
                 QString gc = d.value("curve").toString().trimmed();
                 const bool onCurve = d.value("mode").toString() == QLatin1String("curve") || (!gc.isEmpty() && d.value("mode").toString().isEmpty());
                 if (onCurve && !gc.isEmpty() && !gc.endsWith(QLatin1String(".csv"), Qt::CaseInsensitive)) gc += QStringLiteral(".csv");
-                out["data"] = QJsonObject{ { "age", age }, { "error", err }, { "mode", onCurve && !gc.isEmpty() ? "curve" : "none" },
-                                           { "curve", onCurve ? gc.toLower() : QString() }, { "a", 0 }, { "b", 1 }, { "c", 0 } };
-                if (onCurve && !gc.isEmpty()) {
+                // Mode « eq » du plugin Gauss : mesure = g(t) = a·t² + b·t + c (fichier d'import CSV « equation ; a ; b ; c »).
+                const bool onEq = d.value("mode").toString() == QLatin1String("eq");
+                const double ea = d.value("a").toDouble(0), eb = d.value("b").toDouble(1), ec = d.value("c").toDouble(0);
+                if (onEq && ea == 0 && eb == 0) {
+                    R.errors << QStringLiteral("Date gaussienne par équation invalide dans « %1 » (a = b = 0 : g(t) constante).").arg(name);
+                    continue;
+                }
+                out["data"] = QJsonObject{ { "age", age }, { "error", err },
+                                           { "mode", onEq ? "eq" : (onCurve && !gc.isEmpty() ? "curve" : "none") },
+                                           { "curve", onCurve && !onEq ? gc.toLower() : QString() },
+                                           { "a", onEq ? ea : 0.0 }, { "b", onEq ? eb : 1.0 }, { "c", onEq ? ec : 0.0 } };
+                if (onEq) {
+                    // Dates t telles que g(t) = mesure ± 3σ : bornes de la période d'étude.
+                    int roots = 0;
+                    for (const double y : { age - 3 * err, age + 3 * err }) {
+                        if (ea == 0) { addSpan((y - ec) / eb, (y - ec) / eb); ++roots; continue; }
+                        const double disc = eb * eb - 4 * ea * (ec - y);
+                        if (disc < 0) continue;
+                        const double r1 = (-eb - std::sqrt(disc)) / (2 * ea), r2 = (-eb + std::sqrt(disc)) / (2 * ea);
+                        addSpan(std::min(r1, r2), std::max(r1, r2));
+                        ++roots;
+                    }
+                    if (roots == 0)
+                        R.warnings << QStringLiteral("Date gaussienne « %1 » par équation : aucune date t ne donne la mesure ; vérifiez a, b, c "
+                                                     "et la période d'étude.").arg(out["name"].toString());
+                } else if (onCurve && !gc.isEmpty()) {
                     R.warnings << QStringLiteral("Date gaussienne sur la courbe « %1 » : le fichier doit être dans Calib/Gauss de ChronoModel.").arg(gc);
                     if (const RefCurve* c = CurveStore::get(QStringLiteral("gauss"), gc, CurveFormat::Simple)) addSpan(c->tmin(), c->tmax());
                 } else {
@@ -924,12 +947,14 @@ ChrResult ChrBuilder::build(const QJsonObject& specIn)
                 // utilisée ; sinon elle est gardée (elle peut être installée dans ChronoModel) avec un avertissement.
                 const QStringList knownCurves = CurveStore::names(QStringLiteral("am"));
                 static const QRegularExpression compSuffix(QStringLiteral("_[idf]$"));
+                // Nom canonique (08/12/2026) : « GAL2002sph2014 », « EurW_2017_F.ref » → gal2002sph2014_i, eurw_2017_f.
+                auto compOf = [](const char* k) { return QChar(QLatin1Char(k[6])).toUpper(); };   // « curve_i » → I
                 for (const char* k : { "curve_i", "curve_d", "curve_f" }) {
                     if (!d.contains(k) || knownCurves.isEmpty()) continue;
                     const QString given = d.value(k).toString().trimmed();
-                    QString base = given.toLower();
-                    if (base.endsWith(".ref")) base.chop(4);
-                    if (base.isEmpty() || knownCurves.contains(base)) continue;
+                    const QString base = CurveStore::canonical(QStringLiteral("am"), given, compOf(k));
+                    if (base.isEmpty()) continue;
+                    if (knownCurves.contains(base)) { d.insert(k, base); continue; }
                     if (!d.contains("name") && !compSuffix.match(base).hasMatch()) {
                         out["name"] = given;
                         d.insert("name", given);
@@ -947,7 +972,10 @@ ChrResult ChrBuilder::build(const QJsonObject& specIn)
                     R.warnings << QStringLiteral("Date archéomagnétique « %1 » : courbes de référence par défaut (%2, %3, %4). "
                                                  "Choisissez celles qui conviennent à la région.")
                                     .arg(out["name"].toString(), kAmCurveI, kAmCurveD, kAmCurveF);
-                auto cur = [&](const char* k, const QString& def) { return refName(d.value(k).toString(def)); };
+                // Nom stocké comme ChronoModel le lit (minuscules, « .ref ») : PluginMag compare en minuscules.
+                auto cur = [&](const char* k, const QString& def) {
+                    return refName(CurveStore::canonical(QStringLiteral("am"), d.value(k).toString(def), compOf(k)));
+                };
                 out["plugin_id"] = "am";
                 out["sampler"] = kDateSampler;
                 out["data"] = QJsonObject{
